@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gst::prelude::*;
 use gtk::prelude::*;
@@ -68,6 +68,12 @@ mod imp {
         pub is_stopping_recording: Cell<bool>,
         pub is_taking_picture: Cell<bool>,
         pub is_front_camera: Cell<bool>,
+        /// The camera's image-orientation tag, from its mounting
+        pub camera_orientation: Arc<Mutex<Option<String>>>,
+        /// iio-sensor-proxy, with the accelerometer claimed while the stream runs
+        pub sensor_proxy: RefCell<Option<gio::DBusProxy>>,
+        pub wants_accelerometer: Cell<bool>,
+        pub claiming_accelerometer: Cell<bool>,
 
         pub timeout_handler: RefCell<Option<glib::SourceId>>,
 
@@ -407,6 +413,7 @@ mod imp {
             if let Err(err) = self.camerabin().set_state(gst::State::Null) {
                 log::error!("Could not stop camerabin: {err}");
             }
+            self.obj().release_accelerometer();
 
             self.offload.unparent();
         }
@@ -719,6 +726,7 @@ impl Viewfinder {
 
     /// Starts the viewfinder.
     pub fn start_stream(&self) {
+        self.claim_accelerometer();
         glib::spawn_future_local(glib::clone!(
             #[weak(rename_to = obj)]
             self,
@@ -791,11 +799,83 @@ impl Viewfinder {
     ///
     /// A black frame will be shown after this methods has been called.
     pub fn stop_stream(&self) {
+        self.release_accelerometer();
         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
             log::error!("Could not pause camerabin: {err}");
             self.imp().set_state(ViewfinderState::Error);
         } else {
             log::debug!("Camerabin state successfully set to NULL");
+        }
+    }
+
+    /// Claims iio-sensor-proxy's accelerometer while the stream runs, so captures can be
+    /// rotated by how the device is held.
+    fn claim_accelerometer(&self) {
+        let imp = self.imp();
+        imp.wants_accelerometer.set(true);
+        // iio-sensor-proxy counts claims per client, so only ever hold one
+        if imp.sensor_proxy.borrow().is_some() || imp.claiming_accelerometer.get() {
+            return;
+        }
+        imp.claiming_accelerometer.set(true);
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let claimed = async {
+                    let proxy = gio::DBusProxy::for_bus_future(
+                        gio::BusType::System,
+                        gio::DBusProxyFlags::NONE,
+                        None,
+                        SENSOR_PROXY,
+                        "/net/hadess/SensorProxy",
+                        SENSOR_PROXY,
+                    )
+                    .await?;
+                    proxy
+                        .call_future("ClaimAccelerometer", None, gio::DBusCallFlags::NONE, -1)
+                        .await?;
+                    Ok::<_, glib::Error>(proxy)
+                }
+                .await;
+
+                let imp = obj.imp();
+                imp.claiming_accelerometer.set(false);
+                match claimed {
+                    // The stream may have stopped while claiming
+                    Ok(proxy) if imp.wants_accelerometer.get() => {
+                        imp.sensor_proxy.replace(Some(proxy));
+                    }
+                    Ok(proxy) => release_accelerometer(&proxy),
+                    Err(err) => log::debug!("Could not claim the accelerometer: {err}"),
+                }
+            }
+        ));
+    }
+
+    fn release_accelerometer(&self) {
+        let imp = self.imp();
+        imp.wants_accelerometer.set(false);
+        if let Some(proxy) = imp.sensor_proxy.take() {
+            release_accelerometer(&proxy);
+        }
+    }
+
+    /// How far the device is turned clockwise from upright, in degrees.
+    fn device_rotation(&self) -> u32 {
+        let orientation = self
+            .imp()
+            .sensor_proxy
+            .borrow()
+            .as_ref()
+            .and_then(|proxy| proxy.cached_property("AccelerometerOrientation"))
+            .and_then(|value| value.str().map(str::to_owned));
+        match orientation.as_deref() {
+            Some("left-up") => 90,
+            Some("bottom-up") => 180,
+            Some("right-up") => 270,
+            _ => 0,
         }
     }
 
@@ -894,6 +974,19 @@ impl Viewfinder {
 
         if let Some(datetime) = gst::DateTime::new_now_local_time() {
             tagsetter.add_tag::<gst::tags::DateTime>(&datetime, gst::TagMergeMode::Replace);
+        }
+        let device_rotation = self.device_rotation();
+        if device_rotation != 0 {
+            let camera_orientation = imp.camera_orientation.lock().unwrap().clone();
+            let orientation = with_device_rotation(
+                camera_orientation.as_deref().unwrap_or("rotate-0"),
+                device_rotation,
+                imp.is_front_camera.get(),
+            );
+            tagsetter.add_tag::<gst::tags::ImageOrientation>(
+                &orientation.as_str(),
+                gst::TagMergeMode::Replace,
+            );
         }
         if let Some(camera) = self.camera() {
             let device_model = camera.display_name();
@@ -1178,6 +1271,7 @@ impl Viewfinder {
             &capsfilter_post_decode,
         ])?;
         gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
+        track_camera_orientation(device_src, self.imp().camera_orientation.clone());
 
         self.imp().capsfilter.set(capsfilter).unwrap();
 
@@ -1305,4 +1399,55 @@ fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
     bin.add_pad(&ghost_pad).unwrap();
 
     Ok(bin.upcast())
+}
+
+const SENSOR_PROXY: &str = "net.hadess.SensorProxy";
+
+fn release_accelerometer(proxy: &gio::DBusProxy) {
+    proxy.call(
+        "ReleaseAccelerometer",
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        None::<&gio::Cancellable>,
+        |result| {
+            if let Err(err) = result {
+                log::debug!("Could not release the accelerometer: {err}");
+            }
+        },
+    );
+}
+
+/// Records the camera's image-orientation tag, from its mounting, so how the device is held
+/// can be added to it.
+fn track_camera_orientation(device_src: &gst::Element, orientation: Arc<Mutex<Option<String>>>) {
+    let Some(pad) = device_src.static_pad("src") else {
+        return;
+    };
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(event)) = &info.data
+            && let gst::EventView::Tag(tag) = event.view()
+            && let Some(value) = tag.tag().get::<gst::tags::ImageOrientation>()
+        {
+            *orientation.lock().unwrap() = Some(value.get().to_owned());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Adds the device's rotation to an image-orientation tag value, the other way round for a
+/// front camera, which faces the user. Mirrored values are kept as they are.
+fn with_device_rotation(orientation: &str, device: u32, front: bool) -> String {
+    let Some(camera) = orientation
+        .strip_prefix("rotate-")
+        .and_then(|degrees| degrees.parse::<u32>().ok())
+    else {
+        return orientation.to_owned();
+    };
+    let degrees = if front {
+        camera + 360 - device
+    } else {
+        camera + device
+    } % 360;
+    format!("rotate-{degrees}")
 }
