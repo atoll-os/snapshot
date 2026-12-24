@@ -12,7 +12,7 @@ mod imp {
 
     #[derive(Debug, Default)]
     pub struct GalleryPicture {
-        pub picture: OnceCell<gtk::Picture>,
+        pub picture: OnceCell<crate::ZoomPicture>,
     }
 
     #[glib::object_subclass]
@@ -22,7 +22,14 @@ mod imp {
         type ParentType = crate::GalleryItem;
     }
 
-    impl ObjectImpl for GalleryPicture {}
+    impl ObjectImpl for GalleryPicture {
+        fn constructed(&self) {
+            self.parent_constructed();
+
+            // All of the space is for zooming.
+            self.obj().set_halign(gtk::Align::Fill);
+        }
+    }
     impl WidgetImpl for GalleryPicture {}
     impl BinImpl for GalleryPicture {}
     impl GalleryItemImpl for GalleryPicture {}
@@ -58,8 +65,6 @@ impl GalleryPicture {
     }
 
     pub async fn load_texture(&self) -> anyhow::Result<()> {
-        let imp = self.imp();
-
         self.set_started_loading(true);
 
         let file = self.file();
@@ -73,7 +78,7 @@ impl GalleryPicture {
             return Ok(());
         }
 
-        let picture = imp.picture.get_or_init(gtk::Picture::default);
+        let picture = self.zoom_picture();
 
         self.upcast_ref::<crate::GalleryItem>()
             .set_item(picture.upcast_ref());
@@ -81,13 +86,18 @@ impl GalleryPicture {
         if let Some(basename) = self.file().basename()
             && let Some(label) = basename.to_str()
         {
-            picture.update_property(&[gtk::accessible::Property::Label(label)]);
+            picture.set_label(label);
         }
 
         picture.set_paintable(Some(&texture));
         self.set_thumbnail(&texture);
 
         Ok(())
+    }
+
+    /// The widget that shows the picture, also before it is loaded.
+    pub fn zoom_picture(&self) -> &crate::ZoomPicture {
+        self.imp().picture.get_or_init(crate::ZoomPicture::default)
     }
 
     // Ugh

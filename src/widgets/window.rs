@@ -144,7 +144,12 @@ mod imp {
                 ("win.zoom-reset", None),
             ] {
                 klass.install_action(action, None, move |window, _, _| {
-                    window.imp().camera.change_zoom(factor);
+                    let imp = window.imp();
+                    if imp.navigation_view.visible_page().as_ref() == Some(&*imp.gallery_page) {
+                        imp.gallery.change_zoom(factor);
+                    } else {
+                        imp.camera.change_zoom(factor);
+                    }
                 });
             }
             klass.install_action("win.preferences", None, |window, _, _| {

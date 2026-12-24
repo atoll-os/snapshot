@@ -36,6 +36,8 @@ mod imp {
         pub menu_button: TemplateChild<gtk::MenuButton>,
 
         pub current_item: RefCell<Option<crate::GalleryItem>>,
+        /// Leaves the finger to a picture that is zoomed in
+        pub swipe_binding: RefCell<Option<glib::Binding>>,
     }
 
     #[glib::object_subclass]
@@ -151,13 +153,16 @@ mod imp {
                     obj.action_set_enabled("gallery.previous", has_prev);
                     obj.action_set_enabled("gallery.next", has_next);
 
-                    if let Some(old) = obj.imp().current_item.replace(sliding_view.current_page())
-                        && let Some(video) = old.downcast_ref::<crate::GalleryVideo>()
-                    {
-                        video.pause();
+                    if let Some(old) = obj.imp().current_item.replace(sliding_view.current_page()) {
+                        if let Some(video) = old.downcast_ref::<crate::GalleryVideo>() {
+                            video.pause();
+                        } else if let Some(picture) = old.downcast_ref::<crate::GalleryPicture>() {
+                            picture.zoom_picture().reset();
+                        }
                     }
 
                     obj.setup_media_controls();
+                    obj.setup_swipe();
                 }
             ));
 
@@ -234,8 +239,21 @@ impl Gallery {
     pub fn open(&self) {
         let imp = self.imp();
 
+        self.change_zoom(None);
         if let Some(first) = imp.sliding_view.pages().first() {
             imp.sliding_view.scroll_to_velocity(first, None);
+        }
+    }
+
+    /// Multiplies the zoom of the current picture, `None` goes back to the whole picture.
+    pub fn change_zoom(&self, factor: Option<f64>) {
+        if let Some(picture) = self
+            .imp()
+            .sliding_view
+            .current_page()
+            .and_downcast_ref::<crate::GalleryPicture>()
+        {
+            picture.zoom_picture().change_zoom(factor);
         }
     }
 
@@ -439,6 +457,29 @@ impl Gallery {
             Ok(())
         } else {
             anyhow::bail!("Sliding view does not currently have a page");
+        }
+    }
+
+    fn setup_swipe(&self) {
+        let imp = self.imp();
+
+        let binding = imp
+            .sliding_view
+            .current_page()
+            .and_downcast_ref::<crate::GalleryPicture>()
+            .map(|picture| {
+                picture
+                    .zoom_picture()
+                    .bind_property("zoomed", &*imp.sliding_view, "swipe-enabled")
+                    .invert_boolean()
+                    .sync_create()
+                    .build()
+            });
+        if binding.is_none() {
+            imp.sliding_view.set_swipe_enabled(true);
+        }
+        if let Some(old) = imp.swipe_binding.replace(binding) {
+            old.unbind();
         }
     }
 

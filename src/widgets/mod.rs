@@ -18,6 +18,7 @@ mod shutter_button;
 mod sliding_view;
 mod video_player;
 mod window;
+mod zoom_picture;
 
 pub use camera::Camera;
 pub use camera_controls::CameraControls;
@@ -36,6 +37,7 @@ pub use shutter_button::ShutterButton;
 pub use sliding_view::SlidingView;
 pub use video_player::VideoPlayer;
 pub use window::Window;
+pub use zoom_picture::ZoomPicture;
 
 pub fn init() {
     Camera::static_type();
