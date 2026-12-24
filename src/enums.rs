@@ -50,6 +50,16 @@ pub enum CaptureMode {
     QrDetection,
 }
 
+impl CaptureMode {
+    /// The mode `offset` places after this one in the switcher, if there is one.
+    pub fn neighbor(self, offset: i32) -> Option<Self> {
+        let index = self as i32 + offset;
+        (0..=Self::QrDetection as i32)
+            .contains(&index)
+            .then(|| index.into())
+    }
+}
+
 impl From<i32> for CaptureMode {
     fn from(value: i32) -> Self {
         match value {
@@ -82,4 +92,17 @@ pub enum ControlsLayout {
     #[default]
     Default,
     DetectingCodes,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_neighbor() {
+        assert_eq!(CaptureMode::Picture.neighbor(-1), None);
+        assert_eq!(CaptureMode::Picture.neighbor(1), Some(CaptureMode::Video));
+        assert_eq!(CaptureMode::Video.neighbor(-1), Some(CaptureMode::Picture));
+        assert_eq!(CaptureMode::QrDetection.neighbor(1), None);
+    }
 }

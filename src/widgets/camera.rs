@@ -13,6 +13,11 @@ use super::CameraControls;
 use crate::enums::ControlsLayout;
 use crate::{config, utils};
 
+/// How far a finger moves before it is clear where it goes. The window moves after 8 pixels.
+const MODE_SWIPE_THRESHOLD: f64 = 6.0;
+/// How far a finger has to go to change the mode
+const MODE_SWIPE_DISTANCE: f64 = 60.0;
+
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};
     use std::rc::Rc;
@@ -152,6 +157,54 @@ mod imp {
             self.viewfinder.set_zoom(zoom);
         }
 
+        /// Swiping sideways goes to the next mode, as if the modes were next to each other.
+        fn setup_mode_swipe(&self) {
+            let obj = self.obj();
+
+            let gesture = gtk::GestureDrag::new();
+            // With a mouse, dragging moves the window.
+            gesture.set_touch_only(true);
+            gesture.connect_drag_update(glib::clone!(
+                #[weak]
+                obj,
+                move |gesture, x, y| {
+                    if x.hypot(y) < MODE_SWIPE_THRESHOLD {
+                        return;
+                    }
+                    let sideways = x.abs() > 2.0 * y.abs();
+                    let claimed = gesture
+                        .current_sequence()
+                        .map(|sequence| gesture.sequence_state(&sequence))
+                        == Some(gtk::EventSequenceState::Claimed);
+                    if !claimed {
+                        gesture.set_state(if sideways && !obj.is_recording_active() {
+                            gtk::EventSequenceState::Claimed
+                        } else {
+                            gtk::EventSequenceState::Denied
+                        });
+                    }
+                }
+            ));
+            gesture.connect_drag_end(glib::clone!(
+                #[weak]
+                obj,
+                move |gesture, x, _| {
+                    let claimed = gesture
+                        .current_sequence()
+                        .map(|sequence| gesture.sequence_state(&sequence))
+                        == Some(gtk::EventSequenceState::Claimed);
+                    if !claimed || x.abs() < MODE_SWIPE_DISTANCE {
+                        return;
+                    }
+                    let forwards = (x < 0.0) != (obj.direction() == gtk::TextDirection::Rtl);
+                    if let Some(mode) = obj.capture_mode().neighbor(if forwards { 1 } else { -1 }) {
+                        obj.set_capture_mode(mode);
+                    }
+                }
+            ));
+            self.overlay.add_controller(gesture);
+        }
+
         fn setup_zoom(&self) {
             let obj = self.obj();
 
@@ -265,6 +318,7 @@ mod imp {
             ));
 
             self.setup_zoom();
+            self.setup_mode_swipe();
 
             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
 
