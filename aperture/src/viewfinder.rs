@@ -74,6 +74,9 @@ mod imp {
         pub sensor_proxy: RefCell<Option<gio::DBusProxy>>,
         pub wants_accelerometer: Cell<bool>,
         pub claiming_accelerometer: Cell<bool>,
+        /// The turn of the device that the screen is laid out for, in degrees
+        pub display_rotation: Cell<u32>,
+        pub display_rotation_watch: RefCell<Option<gio::SignalSubscription>>,
 
         pub timeout_handler: RefCell<Option<glib::SourceId>>,
 
@@ -402,6 +405,7 @@ mod imp {
             ));
 
             obj.setup_recording();
+            obj.watch_display_rotation();
         }
 
         fn dispose(&self) {
@@ -862,8 +866,68 @@ impl Viewfinder {
         }
     }
 
+    /// Whether the camera turns together with the device and its screen. A camera on a cable does
+    /// not.
+    fn is_built_in_camera(&self) -> bool {
+        self.camera().is_some_and(|camera| {
+            matches!(
+                camera.location(),
+                crate::CameraLocation::Front | crate::CameraLocation::Back
+            )
+        })
+    }
+
+    fn watch_display_rotation(&self) {
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let Ok(connection) = gio::bus_get_future(gio::BusType::Session).await else {
+                    return;
+                };
+                let weak = obj.downgrade();
+                let watch = crate::display_rotation::watch(&connection, move |rotation| {
+                    if let Some(obj) = weak.upgrade()
+                        && obj.imp().display_rotation.replace(rotation) != rotation
+                    {
+                        log::debug!("The screen is laid out for a turn of {rotation}°");
+                        obj.update_preview_orientation();
+                    }
+                });
+                obj.imp().display_rotation_watch.replace(Some(watch));
+            }
+        ));
+    }
+
+    /// Turns the preview against the screen, so that it stays upright when the screen turns with
+    /// the device.
+    fn update_preview_orientation(&self) {
+        let imp = self.imp();
+        let Some(paintable) = imp.picture.paintable() else {
+            return;
+        };
+
+        let rotation = imp.display_rotation.get();
+        let orientation = if rotation == 0 || !self.is_built_in_camera() {
+            "auto".to_owned()
+        } else {
+            let camera_orientation = imp.camera_orientation.lock().unwrap().clone();
+            // The tag has "flip-rotate-90" where the paintable has "flip-rotate90"
+            with_device_rotation(
+                camera_orientation.as_deref().unwrap_or("rotate-0"),
+                rotation,
+                imp.is_front_camera.get(),
+            )
+            .replace("rotate-", "rotate")
+        };
+        paintable.set_property_from_str("orientation", &orientation);
+    }
+
     /// How far the device is turned clockwise from upright, in degrees.
     fn device_rotation(&self) -> u32 {
+        if !self.is_built_in_camera() {
+            return 0;
+        }
         let orientation = self
             .imp()
             .sensor_proxy
@@ -896,6 +960,9 @@ impl Viewfinder {
                     let data = s.get::<glib::Bytes>("payload").unwrap();
 
                     self.emit_code_detected(data);
+                }
+                Some(s) if s.has_name(CAMERA_ORIENTATION_MESSAGE) => {
+                    self.update_preview_orientation();
                 }
                 _ => (),
             },
@@ -1337,6 +1404,9 @@ impl Viewfinder {
 
         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
         imp.is_front_camera.set(is_front_camera);
+        // The next camera may be mounted another way, and sends no tag if it is upright.
+        imp.camera_orientation.lock().unwrap().take();
+        self.update_preview_orientation();
 
         Ok(())
     }
@@ -1402,6 +1472,7 @@ fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
 }
 
 const SENSOR_PROXY: &str = "net.hadess.SensorProxy";
+const CAMERA_ORIENTATION_MESSAGE: &str = "camera-orientation";
 
 fn release_accelerometer(proxy: &gio::DBusProxy) {
     proxy.call(
@@ -1424,12 +1495,20 @@ fn track_camera_orientation(device_src: &gst::Element, orientation: Arc<Mutex<Op
     let Some(pad) = device_src.static_pad("src") else {
         return;
     };
-    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
         if let Some(gst::PadProbeData::Event(event)) = &info.data
             && let gst::EventView::Tag(tag) = event.view()
             && let Some(value) = tag.tag().get::<gst::tags::ImageOrientation>()
         {
             *orientation.lock().unwrap() = Some(value.get().to_owned());
+            if let Some(element) = pad.parent_element() {
+                let message = gst::message::Element::builder(gst::Structure::new_empty(
+                    CAMERA_ORIENTATION_MESSAGE,
+                ))
+                .src(&element)
+                .build();
+                let _ = element.post_message(message);
+            }
         }
         gst::PadProbeReturn::Ok
     });
@@ -1450,4 +1529,22 @@ fn with_device_rotation(orientation: &str, device: u32, front: bool) -> String {
         camera + device
     } % 360;
     format!("rotate-{degrees}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_with_device_rotation() {
+        // A back camera turns with the device, a front camera against it.
+        assert_eq!(with_device_rotation("rotate-90", 90, false), "rotate-180");
+        assert_eq!(with_device_rotation("rotate-270", 90, false), "rotate-0");
+        assert_eq!(with_device_rotation("rotate-270", 90, true), "rotate-180");
+        assert_eq!(with_device_rotation("rotate-0", 270, true), "rotate-90");
+        assert_eq!(
+            with_device_rotation("flip-rotate-0", 90, false),
+            "flip-rotate-0"
+        );
+    }
 }
