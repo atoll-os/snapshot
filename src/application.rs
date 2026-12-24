@@ -138,9 +138,21 @@ impl Application {
     }
 
     fn setup_gactions(&self) {
-        let actions = [gio::ActionEntryBuilder::new("quit")
-            .activate(|app: &Self, _, _| app.quit())
-            .build()];
+        let actions = [
+            gio::ActionEntryBuilder::new("quit")
+                .activate(|app: &Self, _, _| app.quit())
+                .build(),
+            // The shell calls this for the press of a volume key, see `Window::update_volume_keys()`.
+            // The parameter is 1 for up and -1 for down, both are the shutter.
+            gio::ActionEntryBuilder::new("volume-key")
+                .parameter_type(Some(glib::VariantTy::INT32))
+                .activate(|app: &Self, _, _| {
+                    if let Some(window) = app.active_window().and_downcast::<crate::Window>() {
+                        window.on_volume_key();
+                    }
+                })
+                .build(),
+        ];
 
         self.add_action_entries(actions);
     }
