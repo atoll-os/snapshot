@@ -9,6 +9,12 @@ use crate::CaptureMode;
 use crate::config::{APP_ID, IS_DEVEL, VERSION};
 use crate::utils;
 
+/// The shell that lets the app in front have the volume keys
+const VOLUME_KEYS_NAME: &str = "vibeos.Shell";
+const VOLUME_KEYS_PATH: &str = "/vibeos/Shell";
+/// How often to ask again, once a second, when the shell doesn't see the window in front yet
+const VOLUME_KEYS_RETRIES: u32 = 3;
+
 mod imp {
     use std::cell::{Cell, RefCell};
 
@@ -42,6 +48,8 @@ mod imp {
         pub camera_page_hidden: Cell<bool>,
         pub screen_locked: Cell<bool>,
         pub screen_lock_watch: RefCell<Option<gio::SignalSubscription>>,
+
+        pub volume_keys_taken: Cell<bool>,
     }
 
     impl Default for Window {
@@ -63,6 +71,8 @@ mod imp {
                 camera_page_hidden: Default::default(),
                 screen_locked: Default::default(),
                 screen_lock_watch: Default::default(),
+
+                volume_keys_taken: Default::default(),
             }
         }
     }
@@ -89,6 +99,7 @@ mod imp {
 
             self.camera_page_hidden.set(true);
             obj.update_stream();
+            obj.update_volume_keys();
 
             match obj.capture_mode() {
                 CaptureMode::Picture => obj.set_shutter_mode(crate::ShutterMode::Picture),
@@ -103,6 +114,7 @@ mod imp {
         fn on_camera_page_showing(&self) {
             self.camera_page_hidden.set(false);
             self.obj().update_stream();
+            self.obj().update_volume_keys();
             self.obj().set_shutter_enabled(true);
         }
     }
@@ -222,6 +234,9 @@ mod imp {
                 async move { obj.watch_screen_lock().await }
             ));
 
+            obj.connect_is_active_notify(|window| window.update_volume_keys());
+            obj.connect_visible_dialog_notify(|window| window.update_volume_keys());
+
             // Load latest window state
             obj.load_window_size();
             obj.setup_gactions();
@@ -283,7 +298,10 @@ glib::wrapper! {
 
 impl Window {
     pub fn new(app: &Application) -> Self {
-        glib::Object::builder().property("application", app).build()
+        let window: Self = glib::Object::builder().property("application", app).build();
+        // This needs the application's connection to the bus.
+        window.watch_volume_keys();
+        window
     }
 
     /// Lets the camera run only while someone can see the viewfinder, or for a recording.
@@ -330,6 +348,7 @@ impl Window {
                     if let Some((locked,)) = signal.parameters.get::<(bool,)>() {
                         window.imp().screen_locked.set(locked);
                         window.update_stream();
+                        window.update_volume_keys();
                     }
                 }
             ),
@@ -352,6 +371,7 @@ impl Window {
             Ok(Some((true,))) => {
                 self.imp().screen_locked.set(true);
                 self.update_stream();
+                self.update_volume_keys();
             }
             Ok(_) => (),
             Err(err) => log::warn!("Can't tell whether the screen is locked: {err}"),
@@ -381,8 +401,90 @@ impl Window {
             self,
             move |_| {
                 window.countdown_cancel();
+                window.update_volume_keys();
             }
         ));
+    }
+
+    /// Asks for the volume keys again when the shell that has them was restarted.
+    fn watch_volume_keys(&self) {
+        let Some(connection) = self.application().and_then(|app| app.dbus_connection()) else {
+            return;
+        };
+        // This lasts as long as the application, which has no other window.
+        gio::bus_watch_name_on_connection(
+            &connection,
+            VOLUME_KEYS_NAME,
+            gio::BusNameWatcherFlags::NONE,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, _, _| {
+                    window.imp().volume_keys_taken.set(false);
+                    window.update_volume_keys();
+                }
+            ),
+            |_, _| (),
+        );
+    }
+
+    /// Takes the volume keys as the shutter while the viewfinder is in front. The shell calls the
+    /// action `app.volume-key` then, and takes the keys back when the window loses the focus.
+    fn update_volume_keys(&self) {
+        let imp = self.imp();
+
+        // In the gallery the keys are for the volume of a video.
+        let take = self.is_active()
+            && !imp.camera_page_hidden.get()
+            && !imp.screen_locked.get()
+            && self.visible_dialog().is_none()
+            && !matches!(self.capture_mode(), CaptureMode::QrDetection);
+        if take != imp.volume_keys_taken.replace(take) {
+            self.ask_for_volume_keys(take, VOLUME_KEYS_RETRIES);
+        }
+    }
+
+    fn ask_for_volume_keys(&self, take: bool, retries: u32) {
+        let Some(connection) = self.application().and_then(|app| app.dbus_connection()) else {
+            return;
+        };
+        connection.call(
+            Some(VOLUME_KEYS_NAME),
+            VOLUME_KEYS_PATH,
+            VOLUME_KEYS_NAME,
+            "TakeVolumeKeys",
+            Some(&(APP_ID, take).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            -1,
+            gio::Cancellable::NONE,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |result| {
+                    let Err(err) = result else {
+                        return;
+                    };
+                    log::debug!("The volume keys stay with the shell: {err}");
+                    // After unlocking, the window is active before the shell gives it the focus.
+                    if take && retries > 0 && err.matches(gio::DBusError::AccessDenied) {
+                        glib::timeout_add_seconds_local_once(1, move || {
+                            if window.imp().volume_keys_taken.get() {
+                                window.ask_for_volume_keys(true, retries - 1);
+                            }
+                        });
+                    }
+                }
+            ),
+        );
+    }
+
+    pub fn on_volume_key(&self) {
+        // The keys can have been given back while this was on its way.
+        if self.imp().volume_keys_taken.get() {
+            // It fails while the shutter is disabled.
+            let _ = WidgetExt::activate_action(self, "win.take-picture", None);
+        }
     }
 
     fn save_window_size(&self) -> Result<(), glib::BoolError> {

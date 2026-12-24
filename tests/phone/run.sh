@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume"
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t" || r=1; done; exit $r
 fi
@@ -91,6 +91,20 @@ rotation() {
  mock '{"transform":1,"orientation":"left-up"}'; sleep .5; is "the turned preview is higher" "$([ "$(at 180 90)" != black ] && echo yes)" yes
  drive tap $SHUTTER wait 900; is "turned to the left" "$(turn)" -90
  mock '{"orientation":"right-up"}'; drive tap $SHUTTER wait 900; is "turned to the right" "$(turn)" 90
+}
+volume() {
+ press() { mock "{\"key\":$1}"; sleep 1; grep ^key "$CALLS" | tail -1; }; count() { ls "$HOME/$1" 2>/dev/null | wc -l; }
+ start; is "for the app" "$(press 1)" "key app"; is "a picture" "$(count Pictures/Camera)" 1
+ drive key2 $CONTROL 0x2c wait 500; is "for the volume in the preferences" "$(press 2)" "key volume"
+ drive key 0xff1b wait 500; is "closed" "$(press 3)" "key app"; is "another picture" "$(count Pictures/Camera)" 2
+ mock '{"shell":false}'; mock '{}'; is "after a restart of the shell" "$(press 4)" "key app"
+ mock '{"locked":true,"refuse":true}'; mock '{"refuse":true}'; mock '{}'; sleep 1; is "unlocked, and refused at first" "$(press 10)" "key app"
+ drive key 0x72 wait 500; press 6 >/dev/null; sleep 1; press 7 >/dev/null; sleep 1
+ is "a video" "$(size "$HOME"/Videos/Camera/*)" 1280x720; is "no more pictures" "$(count Pictures/Camera)" 4
+ drive tap $GALLERY wait 900; is "for the volume in the gallery" "$(press 5)" "key volume"; drive tap 23 23 wait 1200
+ gjs -c 'const Gtk = imports.gi.Gtk; Gtk.init(); new Gtk.Window({visible: true}); imports.gi.GLib.MainLoop.new(null, false).run()' & local other=$!
+ sleep 1.5; is "for the volume behind another window" "$(press 8)" "key volume"
+ kill $other; sleep 1; is "in front again" "$(press 9)" "key app"
 }
 "$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
 exit $FAILED
