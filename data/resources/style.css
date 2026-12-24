@@ -78,6 +78,22 @@ button.gallerycontrols.circular {
   min-height: 24px;
 }
 
+gallery .mobile button.gallerycontrols.circular,
+gallery .mobile menubutton.gallerycontrols > button {
+  padding: 12px;
+  min-width: 24px;
+  min-height: 24px;
+}
+
+gallery .mobile popover.menu modelbutton {
+  min-height: 48px;
+}
+
+gallery .mobile menubutton.gallerycontrols {
+  background: none;
+  box-shadow: none;
+}
+
 camera .recording-label {
   padding: 12px 24px;
   border-radius: 500px;

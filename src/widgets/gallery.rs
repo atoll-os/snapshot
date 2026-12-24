@@ -3,6 +3,11 @@ use std::sync::LazyLock;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use anyhow::Context;
+use ashpd::WindowIdentifier;
+use ashpd::desktop::ResponseError;
+use ashpd::desktop::email::EmailRequest;
+use ashpd::desktop::open_uri::OpenFileRequest;
 use gettextrs::gettext;
 use gtk::CompositeTemplate;
 use gtk::{gdk, gio, glib};
@@ -34,6 +39,8 @@ mod imp {
         pub media_controls: TemplateChild<gtk::MediaControls>,
         #[template_child]
         pub menu_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub share_button: TemplateChild<gtk::MenuButton>,
 
         pub current_item: RefCell<Option<crate::GalleryItem>>,
         /// Leaves the finger to a picture that is zoomed in
@@ -65,6 +72,19 @@ mod imp {
             klass.install_action_async("gallery.open", None, async |widget, _, _| {
                 if let Err(err) = widget.open_with_system().await {
                     log::error!("Could not open with system handler: {err}");
+                }
+            });
+            klass.install_action_async("gallery.open-with", None, async |widget, _, _| {
+                if let Err(err) = widget.open_with().await {
+                    log::error!("Could not open with another app: {err}");
+                }
+            });
+            klass.install_action_async("gallery.email", None, async |widget, _, _| {
+                if let Err(err) = widget.send_by_email().await {
+                    log::error!("Could not send by email: {err}");
+                    if let Some(window) = widget.root().and_downcast::<crate::Window>() {
+                        window.send_toast(&gettext("Could not open an email app"));
+                    }
                 }
             });
             klass.install_action("gallery.copy", None, |widget, _, _| {
@@ -155,6 +175,8 @@ mod imp {
 
                         let menu = crate::utils::gallery_item_menu(is_picture);
                         imp.menu_button.set_menu_model(Some(&menu));
+                        let menu = crate::utils::gallery_share_menu(is_picture);
+                        imp.share_button.set_menu_model(Some(&menu));
                     }
 
                     let has_prev = sliding_view.prev_page().is_some();
@@ -325,6 +347,41 @@ impl Gallery {
         launcher.launch_future(window).await?;
 
         Ok(())
+    }
+
+    /// Lets people choose the app.
+    ///
+    /// `gtk::FileLauncher` only asks in a sandbox, otherwise it opens the default app.
+    async fn open_with(&self) -> anyhow::Result<()> {
+        let request = OpenFileRequest::default()
+            .identifier(self.window_identifier().await)
+            .ask(true)
+            .send_file(&self.open_current()?)
+            .await?;
+        unless_cancelled(request.response())
+    }
+
+    async fn send_by_email(&self) -> anyhow::Result<()> {
+        let request = EmailRequest::default()
+            .identifier(self.window_identifier().await)
+            .attach(self.open_current()?.into())
+            .send()
+            .await?;
+        unless_cancelled(request.response())
+    }
+
+    fn open_current(&self) -> anyhow::Result<std::fs::File> {
+        let item = self
+            .imp()
+            .sliding_view
+            .current_page()
+            .context("SlidingView does not have current page")?;
+        let path = item.file().path().context("The file is not local")?;
+        Ok(std::fs::File::open(path)?)
+    }
+
+    async fn window_identifier(&self) -> Option<WindowIdentifier> {
+        WindowIdentifier::from_native(&self.native()?).await
     }
 
     async fn load_items_in(
@@ -608,6 +665,13 @@ impl Gallery {
                 log::error!("Could not delete gallery item: {err}");
             }
         }
+    }
+}
+
+fn unless_cancelled(response: Result<(), ashpd::Error>) -> anyhow::Result<()> {
+    match response {
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(()),
+        response => Ok(response?),
     }
 }
 

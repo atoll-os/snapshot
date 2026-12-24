@@ -9,6 +9,7 @@
         <condition>max-width: 500</condition>
         <setter object="multi_layout" property="layout-name">mobile</setter>
         <setter object="next_button" property="hexpand">True</setter>
+        <setter object="menu_button" property="visible">False</setter>
       </object>
     </child>
     <child>
@@ -143,6 +144,9 @@
                 <property name="name">mobile</property>
                 <property name="content">
                   <object class="GtkBox">
+                    <style>
+                      <class name="mobile"/>
+                    </style>
                     <property name="orientation">vertical</property>
                     <child>
                       <object class="AdwLayoutSlot">
@@ -171,6 +175,31 @@
                             <child>
                               <object class="AdwLayoutSlot">
                                 <property name="id">open_external</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkMenuButton" id="share_button">
+                                <property name="icon-name">send-to-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Share</property>
+                                <property name="valign">center</property>
+                                <style>
+                                  <class name="osd"/>
+                                  <class name="circular"/>
+                                  <class name="gallerycontrols"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton">
+                                <property name="icon-name">user-trash-symbolic</property>
+                                <property name="action-name">gallery.delete</property>
+                                <property name="tooltip-text" translatable="yes">Delete</property>
+                                <property name="valign">center</property>
+                                <style>
+                                  <class name="osd"/>
+                                  <class name="circular"/>
+                                  <class name="gallerycontrols"/>
+                                </style>
                               </object>
                             </child>
                           </object>
