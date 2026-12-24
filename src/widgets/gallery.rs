@@ -381,6 +381,23 @@ impl Gallery {
     fn load_neighbor_pages(&self) {
         let sliding_view = self.imp().sliding_view.get();
 
+        // A picture takes some 10 to 50 MB, don't keep all that were ever looked at.
+        let pages = sliding_view.pages();
+        let current = sliding_view.current_page();
+        if let Some(index) = pages.iter().position(|page| Some(page) == current.as_ref()) {
+            for (_, page) in pages
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| !keep_loaded(*other, index))
+            {
+                if page.started_loading()
+                    && let Some(picture) = page.downcast_ref::<crate::GalleryPicture>()
+                {
+                    picture.unload();
+                }
+            }
+        }
+
         if let Some(current) = sliding_view.current_page()
             && !current.started_loading()
         {
@@ -470,5 +487,28 @@ impl Gallery {
         } else {
             anyhow::bail!("Sliding view does not currently have a page");
         }
+    }
+}
+
+/// Whether the page at `index` stays in memory while the one at `current` is shown.
+///
+/// The gallery button shows the first ones.
+fn keep_loaded(index: usize, current: usize) -> bool {
+    index < 2 || index.abs_diff(current) <= 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keep_loaded() {
+        let kept = |current| {
+            (0..12)
+                .filter(|index| keep_loaded(*index, current))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(0), [0, 1, 2]);
+        assert_eq!(kept(8), [0, 1, 6, 7, 8, 9, 10]);
     }
 }

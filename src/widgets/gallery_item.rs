@@ -21,7 +21,7 @@ mod imp {
         pub load: Cell<bool>,
         #[property(get, set, construct_only)]
         pub is_picture: Cell<bool>,
-        #[property(get, set, type = Option<gdk::Texture>)]
+        #[property(get, set, nullable, type = Option<gdk::Texture>)]
         pub thumbnail: RefCell<Option<gdk::Texture>>,
         #[property(get, set)]
         pub started_loading: Cell<bool>,
@@ -129,7 +129,7 @@ impl GalleryItem {
                     } else {
                         log::error!("Could not load gallery item: {err}");
                     }
-                } else {
+                } else if widget.started_loading() {
                     widget.set_loaded(true);
                 }
             }
@@ -137,6 +137,10 @@ impl GalleryItem {
     }
 
     fn construct_popover(&self) {
+        if self.imp().popover.get().is_some() {
+            return;
+        }
+
         let menu = crate::utils::gallery_item_menu(self.is_picture());
 
         let popover = gtk::PopoverMenu::from_model(Some(&menu));

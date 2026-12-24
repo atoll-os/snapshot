@@ -46,6 +46,17 @@ impl GalleryPicture {
             .build()
     }
 
+    /// Frees the memory of the picture until it is loaded again.
+    pub fn unload(&self) {
+        let item = self.upcast_ref::<crate::GalleryItem>();
+        if let Some(picture) = self.imp().picture.get() {
+            picture.set_paintable(gdk::Paintable::NONE);
+        }
+        item.set_thumbnail(gdk::Texture::NONE);
+        item.set_loaded(false);
+        item.set_started_loading(false);
+    }
+
     pub async fn load_texture(&self) -> anyhow::Result<()> {
         let imp = self.imp();
 
@@ -56,6 +67,11 @@ impl GalleryPicture {
         let image = loader.load_future().await?;
         let frame = image.next_frame_future().await?;
         let texture = glycin_gtk4::frame_get_texture(&frame);
+
+        if !self.started_loading() {
+            // Unloaded in the meantime.
+            return Ok(());
+        }
 
         let picture = imp.picture.get_or_init(gtk::Picture::default);
 
@@ -89,6 +105,7 @@ impl GalleryPicture {
     }
 
     fn set_thumbnail(&self, value: &gdk::Texture) {
-        self.upcast_ref::<crate::GalleryItem>().set_thumbnail(value);
+        self.upcast_ref::<crate::GalleryItem>()
+            .set_thumbnail(Some(value));
     }
 }
