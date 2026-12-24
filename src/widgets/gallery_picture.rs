@@ -12,7 +12,7 @@ mod imp {
 
     #[derive(Debug, Default)]
     pub struct GalleryPicture {
-        pub picture: OnceCell<gtk::Picture>,
+        pub picture: OnceCell<crate::ZoomPicture>,
     }
 
     #[glib::object_subclass]
@@ -22,7 +22,14 @@ mod imp {
         type ParentType = crate::GalleryItem;
     }
 
-    impl ObjectImpl for GalleryPicture {}
+    impl ObjectImpl for GalleryPicture {
+        fn constructed(&self) {
+            self.parent_constructed();
+
+            // All of the space is for zooming.
+            self.obj().set_halign(gtk::Align::Fill);
+        }
+    }
     impl WidgetImpl for GalleryPicture {}
     impl BinImpl for GalleryPicture {}
     impl GalleryItemImpl for GalleryPicture {}
@@ -46,9 +53,18 @@ impl GalleryPicture {
             .build()
     }
 
-    pub async fn load_texture(&self) -> anyhow::Result<()> {
-        let imp = self.imp();
+    /// Frees the memory of the picture until it is loaded again.
+    pub fn unload(&self) {
+        let item = self.upcast_ref::<crate::GalleryItem>();
+        if let Some(picture) = self.imp().picture.get() {
+            picture.set_paintable(gdk::Paintable::NONE);
+        }
+        item.set_thumbnail(gdk::Texture::NONE);
+        item.set_loaded(false);
+        item.set_started_loading(false);
+    }
 
+    pub async fn load_texture(&self) -> anyhow::Result<()> {
         self.set_started_loading(true);
 
         let file = self.file();
@@ -57,7 +73,12 @@ impl GalleryPicture {
         let frame = image.next_frame_future().await?;
         let texture = glycin_gtk4::frame_get_texture(&frame);
 
-        let picture = imp.picture.get_or_init(gtk::Picture::default);
+        if !self.started_loading() {
+            // Unloaded in the meantime.
+            return Ok(());
+        }
+
+        let picture = self.zoom_picture();
 
         self.upcast_ref::<crate::GalleryItem>()
             .set_item(picture.upcast_ref());
@@ -65,13 +86,18 @@ impl GalleryPicture {
         if let Some(basename) = self.file().basename()
             && let Some(label) = basename.to_str()
         {
-            picture.update_property(&[gtk::accessible::Property::Label(label)]);
+            picture.set_label(label);
         }
 
         picture.set_paintable(Some(&texture));
         self.set_thumbnail(&texture);
 
         Ok(())
+    }
+
+    /// The widget that shows the picture, also before it is loaded.
+    pub fn zoom_picture(&self) -> &crate::ZoomPicture {
+        self.imp().picture.get_or_init(crate::ZoomPicture::default)
     }
 
     // Ugh
@@ -89,6 +115,7 @@ impl GalleryPicture {
     }
 
     fn set_thumbnail(&self, value: &gdk::Texture) {
-        self.upcast_ref::<crate::GalleryItem>().set_thumbnail(value);
+        self.upcast_ref::<crate::GalleryItem>()
+            .set_thumbnail(Some(value));
     }
 }

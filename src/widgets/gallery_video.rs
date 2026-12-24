@@ -107,6 +107,7 @@ impl GalleryVideo {
     }
 
     fn set_thumbnail(&self, value: &gdk::Texture) {
-        self.upcast_ref::<crate::GalleryItem>().set_thumbnail(value);
+        self.upcast_ref::<crate::GalleryItem>()
+            .set_thumbnail(Some(value));
     }
 }

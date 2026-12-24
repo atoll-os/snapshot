@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gst::prelude::*;
 use gtk::prelude::*;
@@ -11,13 +11,16 @@ use gtk::{gdk, gio, glib, graphene};
 use crate::VideoFormat;
 use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
+use crate::zoom::ZoomFilter;
 
 /// Default bitrate
 ///
 /// This is the Gstreamer 1.26 default value for x264enc, chosen as reasonable compromise between
-/// quality and file size. Candidate for a preference.
+/// quality and file size. Candidate for a preference. Recordings with larger frames get more, see
+/// [`crate::utils::caps::recording_bitrate`].
 const DEFAULT_BITRATE: u32 = 2048;
 const PROVIDER_TIMEOUT: u64 = 2;
+const MAXIMUM_ZOOM: f64 = 4.0;
 
 #[derive(Debug)]
 enum StateChangeState {
@@ -53,6 +56,11 @@ mod imp {
         video_format: Cell<VideoFormat>,
         #[property(get, set = Self::set_enable_hw_encoding, explicit_notify)]
         enable_hw_encoding: Cell<bool>,
+        #[property(get = Self::zoom, set = Self::set_zoom, explicit_notify, minimum = 1.0, maximum = MAXIMUM_ZOOM, default = 1.0)]
+        zoom: Cell<f64>,
+        /// Whether the application stopped the stream
+        pub is_stopped: Cell<bool>,
+        zoom_filters: OnceCell<[ZoomFilter; 2]>,
 
         pub qrcode_branch: RefCell<Option<gst::Element>>,
         pub devices: OnceCell<crate::DeviceProvider>,
@@ -67,6 +75,15 @@ mod imp {
         pub is_stopping_recording: Cell<bool>,
         pub is_taking_picture: Cell<bool>,
         pub is_front_camera: Cell<bool>,
+        /// The camera's image-orientation tag, from its mounting
+        pub camera_orientation: Arc<Mutex<Option<String>>>,
+        /// iio-sensor-proxy, with the accelerometer claimed while the stream runs
+        pub sensor_proxy: RefCell<Option<gio::DBusProxy>>,
+        pub wants_accelerometer: Cell<bool>,
+        pub claiming_accelerometer: Cell<bool>,
+        /// The turn of the device that the screen is laid out for, in degrees
+        pub display_rotation: Cell<u32>,
+        pub display_rotation_watch: RefCell<Option<gio::SignalSubscription>>,
 
         pub timeout_handler: RefCell<Option<glib::SourceId>>,
 
@@ -161,7 +178,7 @@ mod imp {
                     gst::State::Playing | gst::State::Paused
                 )
             {
-                obj.stop_stream();
+                obj.halt_stream();
             }
 
             if let Some(camera) = camera
@@ -171,8 +188,10 @@ mod imp {
                 self.set_state(ViewfinderState::Error);
             }
 
+            obj.setup_recording();
+
             if obj.is_realized() && matches!(obj.state(), ViewfinderState::Ready) {
-                obj.start_stream();
+                obj.resume_stream();
             }
 
             obj.notify_camera();
@@ -194,6 +213,24 @@ mod imp {
                 obj.reset_pipeline();
                 obj.notify_video_format();
             }
+        }
+
+        fn zoom(&self) -> f64 {
+            self.zoom.get().max(1.0)
+        }
+
+        fn set_zoom(&self, zoom: f64) {
+            let zoom = zoom.clamp(1.0, MAXIMUM_ZOOM);
+            if zoom == self.zoom() {
+                return;
+            }
+
+            self.zoom.set(zoom);
+            for filter in self.zoom_filters.get().into_iter().flatten() {
+                filter.set_zoom(zoom);
+            }
+            self.obj().queue_draw();
+            self.obj().notify_zoom();
         }
 
         fn set_enable_hw_encoding(&self, value: bool) {
@@ -311,10 +348,8 @@ mod imp {
             tee.add_branch(&sink);
             camerabin.set_property("viewfinder-sink", &tee);
 
-            let videoconvert_video = gst::ElementFactory::make("videoconvert")
-                .build()
-                .expect("Missing GStreamer Base Plug-ins");
-            camerabin.set_property("video-filter", &videoconvert_video);
+            let video_filter = ZoomFilter::scaling().expect("Missing GStreamer Plug-ins");
+            camerabin.set_property("video-filter", video_filter.element());
 
             let caps_video = gst_video::video_make_raw_caps(&[
                 gst_video::VideoFormat::I420,
@@ -323,10 +358,9 @@ mod imp {
             .build();
             camerabin.set_property("video-capture-caps", caps_video);
 
-            let videoconvert_image = gst::ElementFactory::make("videoconvert")
-                .build()
-                .expect("Missing GStreamer Base Plug-ins");
-            camerabin.set_property("image-filter", &videoconvert_image);
+            let image_filter = ZoomFilter::cropping().expect("Missing GStreamer Plug-ins");
+            camerabin.set_property("image-filter", image_filter.element());
+            self.zoom_filters.set([video_filter, image_filter]).unwrap();
 
             self.sink_paintable.set(paintablesink).unwrap();
 
@@ -393,6 +427,7 @@ mod imp {
             ));
 
             obj.setup_recording();
+            obj.watch_display_rotation();
         }
 
         fn dispose(&self) {
@@ -404,6 +439,7 @@ mod imp {
             if let Err(err) = self.camerabin().set_state(gst::State::Null) {
                 log::error!("Could not stop camerabin: {err}");
             }
+            self.obj().release_accelerometer();
 
             self.offload.unparent();
         }
@@ -434,18 +470,37 @@ mod imp {
 
             if matches!(self.obj().state(), ViewfinderState::Ready) {
                 log::debug!("Viewfinder realized: starting stream");
-                self.obj().start_stream();
+                self.obj().resume_stream();
             }
         }
 
         fn unrealize(&self) {
             log::debug!("Viewfinder unrealized: stopping stream");
-            self.obj().stop_stream();
+            self.obj().halt_stream();
 
             self.parent_unrealize();
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let zoom = self.zoom() as f32;
+            let zooms = zoom > 1.0 && self.obj().aspect_ratio() > 0.0;
+            if zooms {
+                // Show what a capture will have: the frame stays as large as it is.
+                let (width, height) = (self.obj().width() as f32, self.obj().height() as f32);
+                let frame = fit(width, height, self.obj().aspect_ratio() as f32);
+                let (x, y) = (width / 2.0, height / 2.0);
+
+                snapshot.append_color(
+                    &gtk::gdk::RGBA::BLACK,
+                    &graphene::Rect::new(0.0, 0.0, width, height),
+                );
+                snapshot.push_clip(&frame);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(x, y));
+                snapshot.scale(zoom, zoom);
+                snapshot.translate(&graphene::Point::new(-x, -y));
+            }
+
             if self.is_front_camera.get() {
                 let w = self.obj().width() as f32;
                 snapshot.save();
@@ -455,6 +510,11 @@ mod imp {
                 snapshot.restore();
             } else {
                 self.parent_snapshot(snapshot);
+            }
+
+            if zooms {
+                snapshot.restore();
+                snapshot.pop();
             }
         }
     }
@@ -498,6 +558,12 @@ glib::wrapper! {
     /// Whether to enable hardware video encoding.
     /// `[crate::is_hardware_encoding_supported]` can be used to detect whether
     /// the system supports hardware encoding for a given format.
+    ///
+    ///  Readable | Writable
+    ///
+    /// #### `zoom`
+    /// The digital zoom of the preview, of pictures and of recordings, from 1 to 4. Pictures are
+    /// cropped and not scaled up; recordings keep their size, also when the zoom changes meanwhile.
     ///
     ///  Readable | Writable
     ///
@@ -716,10 +782,25 @@ impl Viewfinder {
 
     /// Starts the viewfinder.
     pub fn start_stream(&self) {
+        self.imp().is_stopped.set(false);
+        self.resume_stream();
+    }
+
+    /// Starts the stream, unless the application stopped it.
+    fn resume_stream(&self) {
+        if self.imp().is_stopped.get() {
+            log::debug!("Not starting the stream, it was stopped");
+            return;
+        }
+
+        self.claim_accelerometer();
         glib::spawn_future_local(glib::clone!(
             #[weak(rename_to = obj)]
             self,
             async move {
+                if obj.imp().is_stopped.get() {
+                    return;
+                }
                 obj.change_state_inner(gst::State::Playing).await;
             }
         ));
@@ -786,13 +867,151 @@ impl Viewfinder {
 
     /// Stops the viewfinder.
     ///
-    /// A black frame will be shown after this methods has been called.
+    /// A black frame will be shown after this methods has been called. The camera stays off until
+    /// [`start_stream`](Self::start_stream), also when another one is set.
     pub fn stop_stream(&self) {
+        self.imp().is_stopped.set(true);
+        self.halt_stream();
+    }
+
+    fn halt_stream(&self) {
+        self.release_accelerometer();
         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
             log::error!("Could not pause camerabin: {err}");
             self.imp().set_state(ViewfinderState::Error);
         } else {
             log::debug!("Camerabin state successfully set to NULL");
+        }
+    }
+
+    /// Claims iio-sensor-proxy's accelerometer while the stream runs, so captures can be
+    /// rotated by how the device is held.
+    fn claim_accelerometer(&self) {
+        let imp = self.imp();
+        imp.wants_accelerometer.set(true);
+        // iio-sensor-proxy counts claims per client, so only ever hold one
+        if imp.sensor_proxy.borrow().is_some() || imp.claiming_accelerometer.get() {
+            return;
+        }
+        imp.claiming_accelerometer.set(true);
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let claimed = async {
+                    let proxy = gio::DBusProxy::for_bus_future(
+                        gio::BusType::System,
+                        gio::DBusProxyFlags::NONE,
+                        None,
+                        SENSOR_PROXY,
+                        "/net/hadess/SensorProxy",
+                        SENSOR_PROXY,
+                    )
+                    .await?;
+                    proxy
+                        .call_future("ClaimAccelerometer", None, gio::DBusCallFlags::NONE, -1)
+                        .await?;
+                    Ok::<_, glib::Error>(proxy)
+                }
+                .await;
+
+                let imp = obj.imp();
+                imp.claiming_accelerometer.set(false);
+                match claimed {
+                    // The stream may have stopped while claiming
+                    Ok(proxy) if imp.wants_accelerometer.get() => {
+                        imp.sensor_proxy.replace(Some(proxy));
+                    }
+                    Ok(proxy) => release_accelerometer(&proxy),
+                    Err(err) => log::debug!("Could not claim the accelerometer: {err}"),
+                }
+            }
+        ));
+    }
+
+    fn release_accelerometer(&self) {
+        let imp = self.imp();
+        imp.wants_accelerometer.set(false);
+        if let Some(proxy) = imp.sensor_proxy.take() {
+            release_accelerometer(&proxy);
+        }
+    }
+
+    /// Whether the camera turns together with the device and its screen. A camera on a cable does
+    /// not.
+    fn is_built_in_camera(&self) -> bool {
+        self.camera().is_some_and(|camera| {
+            matches!(
+                camera.location(),
+                crate::CameraLocation::Front | crate::CameraLocation::Back
+            )
+        })
+    }
+
+    fn watch_display_rotation(&self) {
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let Ok(connection) = gio::bus_get_future(gio::BusType::Session).await else {
+                    return;
+                };
+                let weak = obj.downgrade();
+                let watch = crate::display_rotation::watch(&connection, move |rotation| {
+                    if let Some(obj) = weak.upgrade()
+                        && obj.imp().display_rotation.replace(rotation) != rotation
+                    {
+                        log::debug!("The screen is laid out for a turn of {rotation}°");
+                        obj.update_preview_orientation();
+                    }
+                });
+                obj.imp().display_rotation_watch.replace(Some(watch));
+            }
+        ));
+    }
+
+    /// Turns the preview against the screen, so that it stays upright when the screen turns with
+    /// the device.
+    fn update_preview_orientation(&self) {
+        let imp = self.imp();
+        let Some(paintable) = imp.picture.paintable() else {
+            return;
+        };
+
+        let rotation = imp.display_rotation.get();
+        let orientation = if rotation == 0 || !self.is_built_in_camera() {
+            "auto".to_owned()
+        } else {
+            let camera_orientation = imp.camera_orientation.lock().unwrap().clone();
+            // The tag has "flip-rotate-90" where the paintable has "flip-rotate90"
+            with_device_rotation(
+                camera_orientation.as_deref().unwrap_or("rotate-0"),
+                rotation,
+                imp.is_front_camera.get(),
+            )
+            .replace("rotate-", "rotate")
+        };
+        paintable.set_property_from_str("orientation", &orientation);
+    }
+
+    /// How far the device is turned clockwise from upright, in degrees.
+    fn device_rotation(&self) -> u32 {
+        if !self.is_built_in_camera() {
+            return 0;
+        }
+        let orientation = self
+            .imp()
+            .sensor_proxy
+            .borrow()
+            .as_ref()
+            .and_then(|proxy| proxy.cached_property("AccelerometerOrientation"))
+            .and_then(|value| value.str().map(str::to_owned));
+        match orientation.as_deref() {
+            Some("left-up") => 90,
+            Some("bottom-up") => 180,
+            Some("right-up") => 270,
+            _ => 0,
         }
     }
 
@@ -813,6 +1032,9 @@ impl Viewfinder {
                     let data = s.get::<glib::Bytes>("payload").unwrap();
 
                     self.emit_code_detected(data);
+                }
+                Some(s) if s.has_name(CAMERA_ORIENTATION_MESSAGE) => {
+                    self.update_preview_orientation();
                 }
                 _ => (),
             },
@@ -892,6 +1114,19 @@ impl Viewfinder {
         if let Some(datetime) = gst::DateTime::new_now_local_time() {
             tagsetter.add_tag::<gst::tags::DateTime>(&datetime, gst::TagMergeMode::Replace);
         }
+        let device_rotation = self.device_rotation();
+        if device_rotation != 0 {
+            let camera_orientation = imp.camera_orientation.lock().unwrap().clone();
+            let orientation = with_device_rotation(
+                camera_orientation.as_deref().unwrap_or("rotate-0"),
+                device_rotation,
+                imp.is_front_camera.get(),
+            );
+            tagsetter.add_tag::<gst::tags::ImageOrientation>(
+                &orientation.as_str(),
+                gst::TagMergeMode::Replace,
+            );
+        }
         if let Some(camera) = self.camera() {
             let device_model = camera.display_name();
             tagsetter.add_tag::<gst::tags::DeviceModel>(
@@ -905,11 +1140,17 @@ impl Viewfinder {
         use gst_pbutils::encoding_profile::EncodingProfileBuilder;
         use gst_pbutils::{ElementProperties, ElementPropertiesMapItem};
 
+        let bitrate = self
+            .camera()
+            .and_then(|camera| crate::utils::caps::recording_bitrate(&camera.best_caps()))
+            .map_or(DEFAULT_BITRATE, |bitrate| bitrate.max(DEFAULT_BITRATE));
+        log::debug!("Recording at {bitrate} kbit/s");
+
         // Video encoder properties
         let video_properties_map = ElementProperties::builder_map()
             .item(
                 ElementPropertiesMapItem::builder("x264enc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
                     // tune "zerolatency": Suitable for live-sources like cameras. Crucial to avoid
                     //                     draining the buffer pool.
                     .field("tune", 4)
@@ -921,37 +1162,47 @@ impl Viewfinder {
             )
             .item(
                 ElementPropertiesMapItem::builder("openh264enc")
-                    .field("bitrate", DEFAULT_BITRATE * 1024)
+                    .field("bitrate", bitrate * 1024)
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vah264lpenc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vah264enc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vulkanh264enc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
+                    .build(),
+            )
+            .item(
+                ElementPropertiesMapItem::builder("v4l2h264enc")
+                    .field(
+                        "extra-controls",
+                        gst::Structure::builder("controls")
+                            .field("video_bitrate", (bitrate * 1024) as i32)
+                            .build(),
+                    )
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vp8enc")
-                    .field("target-bitrate", DEFAULT_BITRATE)
+                    .field("target-bitrate", bitrate)
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vavp8lpenc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
                     .build(),
             )
             .item(
                 ElementPropertiesMapItem::builder("vavp8enc")
-                    .field("bitrate", DEFAULT_BITRATE)
+                    .field("bitrate", bitrate)
                     .build(),
             )
             .build();
@@ -1014,8 +1265,13 @@ impl Viewfinder {
                     .name("MP4 audio/video")
                     .description("Standard MP4/H264/MP3");
 
+                // Without a level, v4l2h264enc picks the lowest it offers, 1, which doesn't
+                // describe frames past QCIF. Asking for a profile too fails to negotiate with
+                // openh264enc in encodebin
                 let video_profile = gst_pbutils::EncodingVideoProfile::builder(
-                    &gst::Caps::builder("video/x-h264").build(),
+                    &gst::Caps::builder("video/x-h264")
+                        .field("level", "5.1")
+                        .build(),
                 )
                 .variable_framerate(true)
                 .element_properties(video_properties_map)
@@ -1154,6 +1410,7 @@ impl Viewfinder {
             &capsfilter_post_decode,
         ])?;
         gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
+        track_camera_orientation(device_src, self.imp().camera_orientation.clone());
 
         self.imp().capsfilter.set(capsfilter).unwrap();
 
@@ -1219,6 +1476,9 @@ impl Viewfinder {
 
         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);
         imp.is_front_camera.set(is_front_camera);
+        // The next camera may be mounted another way, and sends no tag if it is upright.
+        imp.camera_orientation.lock().unwrap().take();
+        self.update_preview_orientation();
 
         Ok(())
     }
@@ -1228,13 +1488,25 @@ impl Viewfinder {
             self.imp().camerabin().current_state(),
             gst::State::Playing | gst::State::Paused
         ) {
-            self.stop_stream();
+            self.halt_stream();
             self.setup_recording();
-            self.start_stream();
+            self.resume_stream();
         } else {
             self.setup_recording();
         }
     }
+}
+
+/// The centred rectangle of the given aspect ratio that fits into an area.
+fn fit(width: f32, height: f32, aspect_ratio: f32) -> graphene::Rect {
+    let fit_width = width.min(height * aspect_ratio);
+    let fit_height = fit_width / aspect_ratio;
+    graphene::Rect::new(
+        (width - fit_width) / 2.0,
+        (height - fit_height) / 2.0,
+        fit_width,
+        fit_height,
+    )
 }
 
 fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
@@ -1281,4 +1553,94 @@ fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
     bin.add_pad(&ghost_pad).unwrap();
 
     Ok(bin.upcast())
+}
+
+const SENSOR_PROXY: &str = "net.hadess.SensorProxy";
+const CAMERA_ORIENTATION_MESSAGE: &str = "camera-orientation";
+
+fn release_accelerometer(proxy: &gio::DBusProxy) {
+    proxy.call(
+        "ReleaseAccelerometer",
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        None::<&gio::Cancellable>,
+        |result| {
+            if let Err(err) = result {
+                log::debug!("Could not release the accelerometer: {err}");
+            }
+        },
+    );
+}
+
+/// Records the camera's image-orientation tag, from its mounting, so how the device is held
+/// can be added to it.
+fn track_camera_orientation(device_src: &gst::Element, orientation: Arc<Mutex<Option<String>>>) {
+    let Some(pad) = device_src.static_pad("src") else {
+        return;
+    };
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+        if let Some(gst::PadProbeData::Event(event)) = &info.data
+            && let gst::EventView::Tag(tag) = event.view()
+            && let Some(value) = tag.tag().get::<gst::tags::ImageOrientation>()
+        {
+            *orientation.lock().unwrap() = Some(value.get().to_owned());
+            if let Some(element) = pad.parent_element() {
+                let message = gst::message::Element::builder(gst::Structure::new_empty(
+                    CAMERA_ORIENTATION_MESSAGE,
+                ))
+                .src(&element)
+                .build();
+                let _ = element.post_message(message);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Adds the device's rotation to an image-orientation tag value, the other way round for a
+/// front camera, which faces the user. Mirrored values are kept as they are.
+fn with_device_rotation(orientation: &str, device: u32, front: bool) -> String {
+    let Some(camera) = orientation
+        .strip_prefix("rotate-")
+        .and_then(|degrees| degrees.parse::<u32>().ok())
+    else {
+        return orientation.to_owned();
+    };
+    let degrees = if front {
+        camera + 360 - device
+    } else {
+        camera + device
+    } % 360;
+    format!("rotate-{degrees}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fit() {
+        assert_eq!(
+            fit(360.0, 780.0, 2.0),
+            graphene::Rect::new(0.0, 300.0, 360.0, 180.0)
+        );
+        assert_eq!(
+            fit(780.0, 360.0, 0.5),
+            graphene::Rect::new(300.0, 0.0, 180.0, 360.0)
+        );
+    }
+
+    #[test]
+    fn test_with_device_rotation() {
+        // A back camera turns with the device, a front camera against it.
+        assert_eq!(with_device_rotation("rotate-90", 90, false), "rotate-180");
+        assert_eq!(with_device_rotation("rotate-270", 90, false), "rotate-0");
+        assert_eq!(with_device_rotation("rotate-270", 90, true), "rotate-180");
+        assert_eq!(with_device_rotation("rotate-0", 270, true), "rotate-90");
+        assert_eq!(
+            with_device_rotation("flip-rotate-0", 90, false),
+            "flip-rotate-0"
+        );
+    }
 }

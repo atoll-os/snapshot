@@ -134,14 +134,55 @@ pub fn debug_info() -> String {
 }
 
 pub fn gallery_item_menu(is_picture: bool) -> gio::Menu {
+    let delete = gio::Menu::new();
+    delete.append(Some(&gettext("_Delete")), Some("gallery.delete"));
+
     let menu = gio::Menu::new();
+    menu.append_section(None, &gallery_share_menu(is_picture));
+    menu.append_section(None, &delete);
+    menu.freeze();
+
+    menu
+}
+
+/// The ways to give a picture or a video to another app.
+pub fn gallery_share_menu(is_picture: bool) -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some(&gettext("Send by _Email")), Some("gallery.email"));
+    menu.append(Some(&gettext("_Open With…")), Some("gallery.open-with"));
     if is_picture {
         menu.append(Some(&gettext("_Copy Picture")), Some("gallery.copy"));
     } else {
         menu.append(Some(&gettext("_Copy Video")), Some("gallery.copy"));
     }
-    menu.append(Some(&gettext("_Delete")), Some("gallery.delete"));
     menu.freeze();
 
     menu
+}
+
+/// A zoom factor for people: with one decimal, if there is something to tell.
+pub fn format_zoom(zoom: f64) -> String {
+    let tenths = (zoom * 10.0).round() as u32;
+    let (whole, tenth) = (tenths / 10, tenths % 10);
+    if tenth == 0 {
+        format!("{whole}×")
+    } else {
+        // TRANSLATORS a zoom factor, as in 1.5×. Use the decimal separator of your language
+        gettext("{whole}.{tenth}×")
+            .replace("{whole}", &whole.to_string())
+            .replace("{tenth}", &tenth.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_zoom() {
+        assert_eq!(format_zoom(1.0), "1×");
+        assert_eq!(format_zoom(1.04), "1×");
+        assert_eq!(format_zoom(1.96), "2×");
+        assert_eq!(format_zoom(2.5), "2.5×");
+    }
 }

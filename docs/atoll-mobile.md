@@ -1,0 +1,92 @@
+# Camera on a phone
+
+What Atoll changes in GNOME Camera 51 and why. Measured in a Debian sid container at 360x780 and 780x360 logical pixels in
+German, with test pictures instead of cameras. The pictures are on the `media` branch. Not yet tested on a phone.
+
+The quality of the picture is not a topic here, that is libcamera's part.
+
+## What gets in the way
+
+| On a phone I want to | Camera 51.0 |
+| --- | --- |
+| hold it sideways and get an upright photo | the photo lies on its side, the preview too when the screen turns |
+| get closer | no zoom, not in the viewfinder and not in a picture |
+| see if a picture is sharp | open another app |
+| delete a picture | a menu in the upper corner; the file is gone at once |
+| send a picture to someone | copy, or open the default app |
+| switch to video with the thumb | a switcher at the top |
+| save the battery | the camera runs behind the lock screen, and behind the gallery after coming back |
+| look through many pictures | every one stays in memory, 151 MB for 25 of 1920x1080 |
+
+There already: self-timer, guidelines, QR codes, switching between cameras, landscape layouts.
+
+## What changes
+
+| Change | With | Second way |
+| --- | --- | --- |
+| Photos and videos are upright, however the phone is held | iio-sensor-proxy, `image-orientation` | - |
+| The preview turns with the screen | Mutter's `DisplayConfig` | - |
+| Zoom up to 4x in photos and videos, also during a recording | two fingers | button 1x/2x, Ctrl++, Ctrl+-, Ctrl+0 |
+| Zoom up to 8x in pictures | two fingers, double tap | Ctrl and mouse wheel, the same keys |
+| Share: email, open with, copy; and delete at the bottom of narrow windows | portals | menu, Delete |
+| Undo a deletion; then the trash | `AdwToast` | - |
+| Swipe between photo, video and QR code | GTK, touch only | switcher, P and R |
+| The camera is off when nobody can see the viewfinder | `org.gnome.ScreenSaver`, `GtkWindow:suspended` | - |
+| Two pictures on each side stay in memory: 27 MB for the same 25 | - | - |
+| Messages are above the buttons of narrow windows | libadwaita | - |
+
+A wide window only gets the zoom button and the larger menu of a picture.
+
+## Decisions
+
+- **Zoom is a crop.** Photos are cropped and not scaled up, so nothing is made up; at 2x a photo has a quarter of the
+  pixels. A video can't change its size, so it is scaled back to it. GTK enlarges the preview, not the CPU, which is
+  what camerabin's own zoom would do.
+- **No tap to focus.** libcamera's software ISP has no autofocus an app could give a place to, and the kernel focuses the
+  rear cameras of the 6T by itself. A ring that does nothing would be a lie. The same goes for exposure.
+- **Not Priel's media viewer.** `PrielMediaViewer` is a window of its own on top of the app with its own bars, for a
+  picture in a chat. The gallery is a page already, has videos, and Priel has no Rust bindings. The zoom is about 300
+  lines.
+- **A picture that is zoomed in can't be swiped away.** Otherwise moving it would end in the next one by accident.
+- **The file stays until the message is gone.** Undo doesn't have to get it back from the trash, and if the app is killed
+  in between the picture is still there. Only the last deletion can be undone.
+- **No share dialog.** GNOME has none. Email and "Open With" are what the portals offer.
+- **A recording goes on behind the lock screen**, as before; the camera stops when it ends.
+- **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
+  to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does.
+
+## Left out
+
+- **Volume key as the shutter.** The shell takes these keys. VibeOS has `TakeVolumeKeys(s app_id, b take)` on
+  `vibeos.Shell` for it: while an app has the focus and asked, the shell calls its action `volume-key` with an `i`, +1 for
+  up and -1 for down, through `org.freedesktop.Application.ActivateAction`. shell-atoll does not have that method. With it
+  the app needs the action, one call when the focus changes, and to release it on exit.
+- **Camera over the lock screen.** The shell would have to show one app without unlocking, and the app a gallery with only
+  the pictures of this visit.
+- **A name for each of three cameras.** The button goes to the next camera, or opens a list from three on, as before.
+
+## Known limits
+
+- In a phone held sideways share and delete are in the menu at the top, as in a wide window.
+- After Ctrl+G the focus is on nothing, so the first arrow key only sets it (as in 51.0). A picture that is zoomed in
+  can't be moved with keys.
+- The list of 1,500 pictures takes one to four seconds to load, as in 51.0. The viewfinder doesn't wait for it.
+- Videos in the gallery are not freed.
+- The viewfinder always zooms to its centre, wherever the fingers are.
+
+## To try on the OnePlus 6T
+
+1. Photo and video in all four positions, back and front camera, with auto-rotation on and off: is the file upright in
+   Files and on a computer, is the preview upright, is the front camera not upside down?
+2. Twenty photos in a row: does the app stay open? (In the container GL crashes, see `PATCHES.md`.)
+3. Zoom to 4x: is the preview smooth, does the photo show what the preview did? Does a video at 2x keep its frame rate?
+4. Hardware encoding on: does a video play in Files and on a computer, with zoom as well?
+5. Lock the phone with the viewfinder open, then unlock: does the preview come back, and how fast? While it is locked,
+   `pw-top` shows no camera and the phone stays cool.
+6. The same with the overview, another app in front, and the gallery open.
+7. Lock during a recording, unlock, stop: is the video whole?
+8. Gallery with real pictures of the camera: is swiping smooth, is a picture there right away, how much memory after 30?
+9. Pinch, double tap, move with one finger. Is there an accidental "back" from the edge of the screen?
+10. Share by email with Geary, and "Open With": does the app get the picture?
+11. Swipe between the modes: is it too easy or too hard to do by accident?
+12. Time from the tap on the icon to the first picture.

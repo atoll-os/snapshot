@@ -1,0 +1,96 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 The Atoll authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
+# Each test has a session of its own and takes about 15 seconds.
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation"
+if [ -z "$INSIDE" ]; then
+ r=0; for t in ${@:-$ALL}; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t" || r=1; done; exit $r
+fi
+
+S=org.gnome.Snapshot SHUTTER="180 736" GALLERY="102 736" CONTROL=0xffe3 SUPER=0xffeb FAILED=0
+LOG=$XDG_RUNTIME_DIR/app.log MOCK=$XDG_RUNTIME_DIR/mock.json CALLS=$XDG_RUNTIME_DIR/calls.log
+drive() { gjs -m "$HERE"/drive.js "$@"; }
+mock() { echo "$1" > "$MOCK"; sleep .5; }
+is() { [ "$2" = "$3" ] && echo "ok   $1" || { echo "FAIL $1: $2, expected $3"; FAILED=1; }; }
+start() {
+ gsettings set $S is-maximized true; gsettings set $S enable-audio-recording false
+ gsettings set $S last-camera-id "Built-in Back Camera"
+ gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
+ # Mutter has a touchscreen and focus only after there was input
+ drive tap 5 5 key 0xffe1 wait 60000 & sleep .8
+ mock "${1:-{\}}"
+ export DBUS_SESSION_BUS_ADDRESS_APP=$(dbus-daemon --session --fork --print-address)
+ DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS_APP python3 "$HERE"/mocks.py "$MOCK" >"$CALLS" 2>&1 & sleep .5
+ DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS_APP DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS_APP \
+  RUST_LOG=snapshot=debug,aperture=debug ${APP:-snapshot} >"$LOG" 2>&1 & PID=$!
+ for i in $(seq 60); do grep -q 'camerabin state to Playing' "$LOG" && break; sleep .1; done; sleep 2.5
+}
+# pictures N: invented ones. The odd ones are red, the others blue, all are wide
+pictures() { for i in $(seq "$1"); do c=blue; [ $((i % 2)) = 1 ] && c=red
+ ffmpeg -v error -f lavfi -i color=$c:s=1600x1200:d=0.1 -frames:v 1 "$HOME/Pictures/Camera/$i.jpg"; sleep .02; done; }
+# at X Y: the colour there
+at() { drive shot "$XDG_RUNTIME_DIR/shot.png"; ffmpeg -v error -i "$XDG_RUNTIME_DIR/shot.png" -vf "crop=1:1:$1:$2,format=rgb24" -f rawvideo - |
+ od -An -tu1 | awk '{print (($1>150&&$3<100) ? "red" : ($3>150&&$1<100) ? "blue" : ($1+$2+$3<150) ? "black" : "other")}'; }
+camera() { pw-dump | python3 -c 'import json,sys
+print("on" if any("Stream/Input/Video" == (o.get("info",{}).get("props") or {}).get("media.class") and "Snapshot" in str(o["info"]["props"]) and o["info"]["state"] == "running" for o in json.load(sys.stdin)) else "off")'; }
+size() { ffprobe -v error -show_entries stream=width,height -of csv=p=0:s=x "$@" 2>&1; }
+files() { ls "$HOME/$1" 2>/dev/null | tr '\n' ' '; }
+
+zoom() {
+ start; drive tap $SHUTTER wait 900; is "whole picture" "$(size "$HOME"/Pictures/Camera/*)" 1280x720; rm "$HOME"/Pictures/Camera/*
+ drive pinch 180 390 40 80 300 wait 300 tap $SHUTTER wait 900; is "pinched to 2x" "$(size "$HOME"/Pictures/Camera/*)" 640x360; rm "$HOME"/Pictures/Camera/*
+ drive tap 180 656 wait 200 tap $SHUTTER wait 900; is "back with the button" "$(size "$HOME"/Pictures/Camera/*)" 1280x720; rm "$HOME"/Pictures/Camera/*
+ drive key2 $CONTROL 0x2b key2 $CONTROL 0x2b wait 200 tap $SHUTTER wait 900; is "Ctrl and + twice" "$(size "$HOME"/Pictures/Camera/*)" 820x464
+}
+gallery() {
+ pictures 2; start; drive tap $GALLERY wait 900; is "above the picture" "$(at 180 120)" black
+ drive pinch 180 390 30 90 300; is "pinched" "$(at 180 120)" blue
+ drive swipe 300 390 60 390 150 wait 500; is "a finger moves it" "$(at 180 390)" blue
+ drive tap 180 390 tap 180 390 wait 500; is "whole after a double tap" "$(at 180 120)" black
+ drive swipe 300 390 60 390 150 wait 500; is "swiped to the next" "$(at 180 390)" red
+}
+memory() {
+ rss() { awk '/^VmRSS/{print int($2/1024)}' /proc/$PID/status; }
+ pictures 30; start; drive tap $GALLERY wait 900; local before=$(rss) keys=; for i in $(seq 25); do keys="$keys key 0xff53"; done
+ drive $keys wait 1000; local more=$(($(rss) - before)); is "25 pictures take less than 80 MB ($more)" $((more < 80)) 1
+}
+delete() {
+ local T=.local/share/Trash/files; pictures 3; start; drive tap $GALLERY wait 900 key 0xffff wait 500
+ is "still there" "$(files Pictures/Camera)" "1.jpg 2.jpg 3.jpg "; is "not shown" "$(at 180 390)" blue
+ drive tap 262 660 wait 600; is "undone" "$(at 180 390)" red
+ drive tap 318 738 wait 5600; is "in the trash" "$(files $T)" "3.jpg "
+ drive key 0xffff wait 300 key2 $CONTROL 0x71 wait 500; is "in the trash after quitting" "$(files $T)" "2.jpg 3.jpg "
+}
+share() {
+ pictures 1; start; drive tap $GALLERY wait 900 tap 268 738 wait 500 tap 240 575 wait 700
+ is "email" "$(grep ComposeEmail "$CALLS")" "ComposeEmail ['1.jpg'] {}"
+ drive tap 268 738 wait 500 tap 240 623 wait 700; is "open with" "$(grep OpenFile "$CALLS")" "OpenFile ['1.jpg'] {'ask': True}"
+}
+stream() {
+ pictures 1; gsettings set org.gnome.mutter dynamic-workspaces false; start '{"locked":true}'; is "started behind the lock screen" "$(camera)" off
+ mock '{}'; sleep 1; is "unlocked" "$(camera)" on
+ mock '{"locked":true}'; is "locked" "$(camera)" off; mock '{}'; sleep 1
+ drive tap $GALLERY wait 900 key2 $SUPER 0xff56 wait 4500 key2 $SUPER 0xff55 wait 1200; is "back in the gallery" "$(camera)" off
+ drive tap 23 23 wait 1200; is "back in the viewfinder" "$(camera)" on
+}
+recording() {
+ pictures 1; start; drive key 0x72 wait 300 tap $SHUTTER wait 1200 tap 180 656 wait 800 tap $GALLERY wait 2500
+ is "whole after opening the gallery and zooming" "$(size "$HOME"/Videos/Camera/*)" 1280x720; is "camera" "$(camera)" off
+}
+swipe() {
+ mode() { gsettings get $S capture-mode; }; start
+ drive swipe 300 390 100 400 150; is "to the left" "$(mode)" "'video'"
+ drive tap $SHUTTER wait 1200 swipe 100 390 300 400 150; is "not while recording" "$(mode)" "'video'"
+ drive tap $SHUTTER wait 1500 swipe 100 390 300 400 150; is "to the right" "$(mode)" "'picture'"
+ drive swipe 100 390 300 400 150; is "at the end" "$(mode)" "'picture'"
+}
+rotation() {
+ turn() { ffprobe -v error -show_entries frame_side_data=rotation -of csv=p=0 "$HOME"/Pictures/Camera/* | tr -d ,; rm "$HOME"/Pictures/Camera/*; }
+ start; is "above the preview" "$(at 180 90)" black
+ mock '{"transform":1,"orientation":"left-up"}'; sleep .5; is "the turned preview is higher" "$([ "$(at 180 90)" != black ] && echo yes)" yes
+ drive tap $SHUTTER wait 900; is "turned to the left" "$(turn)" -90
+ mock '{"orientation":"right-up"}'; drive tap $SHUTTER wait 900; is "turned to the right" "$(turn)" 90
+}
+"$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
+exit $FAILED

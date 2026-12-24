@@ -13,8 +13,14 @@ use super::CameraControls;
 use crate::enums::ControlsLayout;
 use crate::{config, utils};
 
+/// How far a finger moves before it is clear where it goes. The window moves after 8 pixels.
+const MODE_SWIPE_THRESHOLD: f64 = 6.0;
+/// How far a finger has to go to change the mode
+const MODE_SWIPE_DISTANCE: f64 = 60.0;
+
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};
+    use std::rc::Rc;
 
     use gtk::{CallbackAction, Shortcut, ShortcutController, ShortcutTrigger};
 
@@ -65,6 +71,13 @@ mod imp {
         pub qr_screen_bin: TemplateChild<crate::QrScreenBin>,
         #[template_child]
         pub stack: TemplateChild<gtk::Stack>,
+
+        #[template_child]
+        pub overlay: TemplateChild<gtk::Overlay>,
+        #[template_child]
+        pub zoom_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub zoom_label: TemplateChild<gtk::Label>,
 
         #[template_child]
         pub guidelines: TemplateChild<crate::GuidelinesBin>,
@@ -131,6 +144,96 @@ mod imp {
             } else {
                 obj.remove_css_class("mobile");
             }
+        }
+
+        /// Toggles between the whole picture and twofold zoom.
+        #[template_callback]
+        fn on_zoom_button_clicked(&self) {
+            let zoom = if self.viewfinder.zoom() > 1.0 {
+                1.0
+            } else {
+                2.0
+            };
+            self.viewfinder.set_zoom(zoom);
+        }
+
+        /// Swiping sideways goes to the next mode, as if the modes were next to each other.
+        fn setup_mode_swipe(&self) {
+            let obj = self.obj();
+
+            let gesture = gtk::GestureDrag::new();
+            // With a mouse, dragging moves the window.
+            gesture.set_touch_only(true);
+            gesture.connect_drag_update(glib::clone!(
+                #[weak]
+                obj,
+                move |gesture, x, y| {
+                    if x.hypot(y) < MODE_SWIPE_THRESHOLD {
+                        return;
+                    }
+                    let sideways = x.abs() > 2.0 * y.abs();
+                    let claimed = gesture
+                        .current_sequence()
+                        .map(|sequence| gesture.sequence_state(&sequence))
+                        == Some(gtk::EventSequenceState::Claimed);
+                    if !claimed {
+                        gesture.set_state(if sideways && !obj.is_recording_active() {
+                            gtk::EventSequenceState::Claimed
+                        } else {
+                            gtk::EventSequenceState::Denied
+                        });
+                    }
+                }
+            ));
+            gesture.connect_drag_end(glib::clone!(
+                #[weak]
+                obj,
+                move |gesture, x, _| {
+                    let claimed = gesture
+                        .current_sequence()
+                        .map(|sequence| gesture.sequence_state(&sequence))
+                        == Some(gtk::EventSequenceState::Claimed);
+                    if !claimed || x.abs() < MODE_SWIPE_DISTANCE {
+                        return;
+                    }
+                    let forwards = (x < 0.0) != (obj.direction() == gtk::TextDirection::Rtl);
+                    if let Some(mode) = obj.capture_mode().neighbor(if forwards { 1 } else { -1 }) {
+                        obj.set_capture_mode(mode);
+                    }
+                }
+            ));
+            self.overlay.add_controller(gesture);
+        }
+
+        fn setup_zoom(&self) {
+            let obj = self.obj();
+
+            // The controls lie on top of the viewfinder, so the gesture is on what contains both.
+            let start = Rc::new(Cell::new(1.0));
+            let gesture = gtk::GestureZoom::new();
+            gesture.connect_begin(glib::clone!(
+                #[weak]
+                obj,
+                #[strong]
+                start,
+                move |gesture, _| {
+                    start.set(obj.imp().viewfinder.zoom());
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
+            ));
+            gesture.connect_scale_changed(glib::clone!(
+                #[weak]
+                obj,
+                move |_, scale| obj.imp().viewfinder.set_zoom(start.get() * scale)
+            ));
+            self.overlay.add_controller(gesture);
+
+            self.viewfinder.connect_zoom_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |_| obj.update_zoom_button()
+            ));
+            obj.update_zoom_button();
         }
     }
 
@@ -213,6 +316,9 @@ mod imp {
                     }
                 }
             ));
+
+            self.setup_zoom();
+            self.setup_mode_swipe();
 
             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
 
@@ -484,6 +590,7 @@ impl Camera {
             self.stop_recording();
         }
 
+        imp.viewfinder.set_zoom(1.0);
         imp.viewfinder.set_camera(camera);
     }
 
@@ -573,6 +680,16 @@ impl Camera {
         self.imp().viewfinder.start_stream();
     }
 
+    pub fn page_visible(&self) -> bool {
+        self.imp().page_visible.get()
+    }
+
+    pub fn connect_recording_done<F: Fn() + 'static>(&self, f: F) {
+        self.imp()
+            .viewfinder
+            .connect_recording_done(move |_, _| f());
+    }
+
     pub fn set_page_visible(&self, visible: bool) {
         self.imp().page_visible.set(visible);
         self.update_idle_inhibit();
@@ -593,6 +710,23 @@ impl Camera {
         } else {
             window.uninhibit();
         }
+    }
+
+    /// Multiplies the zoom, `None` goes back to the whole picture.
+    pub fn change_zoom(&self, factor: Option<f64>) {
+        let viewfinder = &self.imp().viewfinder;
+        viewfinder.set_zoom(factor.map_or(1.0, |factor| viewfinder.zoom() * factor));
+    }
+
+    fn update_zoom_button(&self) {
+        let imp = self.imp();
+
+        let label = utils::format_zoom(imp.viewfinder.zoom());
+        // TRANSLATORS the name of a button for screen readers, {zoom} is for example 2×
+        let name = gettext("Zoom {zoom}").replace("{zoom}", &label);
+        imp.zoom_label.set_label(&label);
+        imp.zoom_button
+            .update_property(&[gtk::accessible::Property::Label(&name)]);
     }
 
     pub fn toggle_guidelines(&self) {

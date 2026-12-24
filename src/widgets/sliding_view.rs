@@ -63,6 +63,10 @@ mod imp {
         /// Page that is currently shown or the animation is animating towards
         #[property(get, explicit_notify)]
         pub(super) current_page: RefCell<Option<crate::GalleryItem>>,
+
+        /// Whether swiping goes to another page
+        #[property(get = Self::swipe_enabled, set = Self::set_swipe_enabled)]
+        swipe_enabled: std::marker::PhantomData<bool>,
     }
 
     #[glib::object_subclass]
@@ -252,6 +256,18 @@ mod imp {
     impl SlidingView {
         fn page_spacing(&self, width: i32) -> f32 {
             width as f32 * PAGE_SPACING_PERCENT + PAGE_SPACING_FIXED
+        }
+
+        fn swipe_enabled(&self) -> bool {
+            self.swipe_tracker
+                .get()
+                .is_some_and(|tracker| tracker.is_enabled())
+        }
+
+        fn set_swipe_enabled(&self, enabled: bool) {
+            if let Some(tracker) = self.swipe_tracker.get() {
+                tracker.set_enabled(enabled);
+            }
         }
 
         fn is_rtl(&self) -> bool {

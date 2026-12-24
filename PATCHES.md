@@ -1,0 +1,44 @@
+# Atoll's patches to GNOME Camera
+
+`atoll-51` is upstream's [snapshot](https://gitlab.gnome.org/GNOME/snapshot) tag `51.0` (the version in Debian sid) plus
+the commits below, rebased onto every upstream tag. Every commit is written so that it could go upstream; offering one
+there is done by hand, not by an agent.
+
+| Commit | From | State |
+| --- | --- | --- |
+| aperture: Make V4L2 hardware recordings usable | upstream `main`, f56e6231 | drop with the next release |
+| aperture: Scale the recording bitrate with the frame size | upstream `main`, 6a81ba8 | drop with the next release |
+| aperture: Rotate captures to match the device orientation | upstream !475, ea6a8e04, not merged | drop when it is |
+| viewfinder: Turn the preview with the screen | Atoll | carried, belongs to !475 |
+| camera: Zoom with two fingers, a button or keys | Atoll | carried |
+| gallery: Free pictures that are far away | Atoll | carried |
+| gallery: Zoom into pictures | Atoll | carried, upstream issues #200 and #201 |
+| gallery: Undo the deletion of a picture | Atoll | carried |
+| gallery: Share and delete at the bottom | Atoll | carried |
+| window: Run the camera only while it is visible | Atoll | carried, fixes two bugs of upstream's |
+| camera: Swipe between the modes | Atoll | carried |
+| Update German translation | Atoll | carried |
+| tests: Use the app with fingers | Atoll | stays here |
+| docs: Describe Atoll's changes | Atoll | stays here |
+
+What they change and why is in [docs/atoll-mobile.md](docs/atoll-mobile.md). There are no new crates; `ashpd` is built
+with its features `email` and `open_uri`.
+
+## Tests
+
+`cargo test --workspace` covers the calculations: the turn of the screen, the crop, how far a picture moves, which ones
+stay in memory, the order of the modes.
+
+`tests/phone/run.sh` uses the installed app with virtual fingers at 360x780, with two cameras in a PipeWire of its own
+and mocks of the lock screen, the sensor, the screen and the portals. It needs `mutter`, `gjs`, `pipewire`,
+`wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer plugins. `APP=/usr/bin/snapshot tests/phone/run.sh` runs the same
+with Debian's app, which has to fail.
+
+The tests draw with Cairo (`GSK_RENDERER=cairo`): with software GL in a container both the unchanged and this app crash
+when they take a picture.
+
+## Upstream, to file by hand
+
+- Opening the gallery during a recording leaves a video without an end, which no player opens (GNOME/snapshot, 51.0).
+- Coming back to the window while the gallery is open starts the camera (GNOME/snapshot, 51.0).
+- "Open with" of `GtkFileLauncher:always-ask` opens the default app without asking outside of a sandbox (GNOME/gtk).

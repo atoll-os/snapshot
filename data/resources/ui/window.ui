@@ -2,6 +2,16 @@
 <interface>
   <template class="Window" parent="AdwApplicationWindow">
     <property name="title" translatable="yes">Camera</property>
+    <!-- This must match the requests in camera.ui -->
+    <property name="width-request">360</property>
+    <property name="height-request">294</property>
+    <child>
+      <object class="AdwBreakpoint">
+        <condition>max-width: 500</condition>
+        <signal name="apply" handler="on_narrow" swapped="yes"/>
+        <signal name="unapply" handler="on_wide" swapped="yes"/>
+      </object>
+    </child>
     <child>
       <object class="AdwToastOverlay" id="toast_overlay">
         <child>
