@@ -29,6 +29,7 @@ There already: self-timer, guidelines, QR codes, switching between cameras, land
 | Zoom up to 4x in photos and videos, also during a recording | two fingers | button 1x/2x, Ctrl++, Ctrl+-, Ctrl+0 |
 | Zoom up to 8x in pictures | two fingers, double tap | Ctrl and mouse wheel, the same keys |
 | Share: email, open with, copy; and delete at the bottom of narrow windows | portals | menu, Delete |
+| A volume key is the shutter; it starts and stops a video | `vibeos.Shell`, `TakeVolumeKeys` | button, T |
 | Undo a deletion; then the trash | `AdwToast` | - |
 | Swipe between photo, video and QR code | GTK, touch only | switcher, P and R |
 | The camera is off when nobody can see the viewfinder | `org.gnome.ScreenSaver`, `GtkWindow:suspended` | - |
@@ -50,17 +51,19 @@ A wide window only gets the zoom button and the larger menu of a picture.
 - **A picture that is zoomed in can't be swiped away.** Otherwise moving it would end in the next one by accident.
 - **The file stays until the message is gone.** Undo doesn't have to get it back from the trash, and if the app is killed
   in between the picture is still there. Only the last deletion can be undone.
+- **The volume keys are the shutter only in front of the viewfinder.** The shell has these keys. The app asks for them
+  with `TakeVolumeKeys(s app_id, b take)` on `vibeos.Shell`, and the shell then calls the action `app.volume-key` for
+  each press, once however long the key is held. In the gallery, in a dialog and for QR codes the keys change the
+  volume, and the shell keeps them behind the lock screen and in calls. The self-timer runs as with the button. A shell
+  without that method, such as GNOME's own, changes the volume as before.
 - **No share dialog.** GNOME has none. Email and "Open With" are what the portals offer.
 - **A recording goes on behind the lock screen**, as before; the camera stops when it ends.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
-  to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does.
+  to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
+  doesn't get the volume keys either.
 
 ## Left out
 
-- **Volume key as the shutter.** The shell takes these keys. VibeOS has `TakeVolumeKeys(s app_id, b take)` on
-  `vibeos.Shell` for it: while an app has the focus and asked, the shell calls its action `volume-key` with an `i`, +1 for
-  up and -1 for down, through `org.freedesktop.Application.ActivateAction`. shell-atoll does not have that method. With it
-  the app needs the action, one call when the focus changes, and to release it on exit.
 - **Camera over the lock screen.** The shell would have to show one app without unlocking, and the app a gallery with only
   the pictures of this visit.
 - **A name for each of three cameras.** The button goes to the next camera, or opens a list from three on, as before.
@@ -89,4 +92,8 @@ A wide window only gets the zoom button and the larger menu of a picture.
 9. Pinch, double tap, move with one finger. Is there an accidental "back" from the edge of the screen?
 10. Share by email with Geary, and "Open With": does the app get the picture?
 11. Swipe between the modes: is it too easy or too hard to do by accident?
-12. Time from the tap on the icon to the first picture.
+12. Volume up and volume down take a photo, and start and stop a video. Held, it is one photo. During a call, while an
+    alarm rings and in the gallery they change the volume. Volume down with power is a screenshot and not a photo.
+    After unlocking the phone with the viewfinder open they are the shutter again.
+13. Open the gallery, go back and record a video: is it whole? With the test camera it is empty, in 51.0 too.
+14. Time from the tap on the icon to the first picture.

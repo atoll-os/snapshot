@@ -17,6 +17,7 @@ there is done by hand, not by an agent.
 | gallery: Share and delete at the bottom | Atoll | carried |
 | window: Run the camera only while it is visible | Atoll | carried, fixes two bugs of upstream's |
 | camera: Swipe between the modes | Atoll | carried |
+| window: Take pictures with the volume keys | Atoll | carried, needs shell-atoll or VibeOS's shell |
 | Update German translation | Atoll | carried |
 | tests: Use the app with fingers | Atoll | stays here |
 | docs: Describe Atoll's changes | Atoll | stays here |
@@ -30,7 +31,7 @@ with its features `email` and `open_uri`.
 stay in memory, the order of the modes.
 
 `tests/phone/run.sh` uses the installed app with virtual fingers at 360x780, with two cameras in a PipeWire of its own
-and mocks of the lock screen, the sensor, the screen and the portals. It needs `mutter`, `gjs`, `pipewire`,
+and mocks of the lock screen, the sensor, the screen, the volume keys and the portals. It needs `mutter`, `gjs`, `pipewire`,
 `wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer plugins. `APP=/usr/bin/snapshot tests/phone/run.sh` runs the same
 with Debian's app, which has to fail.
 
@@ -41,4 +42,7 @@ when they take a picture.
 
 - Opening the gallery during a recording leaves a video without an end, which no player opens (GNOME/snapshot, 51.0).
 - Coming back to the window while the gallery is open starts the camera (GNOME/snapshot, 51.0).
+- A video recorded after the camera was stopped and started again, for example by a visit to the gallery, is empty.
+  Seen with 51.0, with this app, and with `camerabin` and `pipewiresrc` alone; not with `videotestsrc`. So far only with
+  the test camera of `tests/phone` (PipeWire or GStreamer, after a check with a real camera).
 - "Open with" of `GtkFileLauncher:always-ask` opens the default app without asking outside of a sandbox (GNOME/gtk).
