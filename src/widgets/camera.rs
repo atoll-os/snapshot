@@ -15,6 +15,7 @@ use crate::{config, utils};
 
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};
+    use std::rc::Rc;
 
     use gtk::{CallbackAction, Shortcut, ShortcutController, ShortcutTrigger};
 
@@ -65,6 +66,13 @@ mod imp {
         pub qr_screen_bin: TemplateChild<crate::QrScreenBin>,
         #[template_child]
         pub stack: TemplateChild<gtk::Stack>,
+
+        #[template_child]
+        pub overlay: TemplateChild<gtk::Overlay>,
+        #[template_child]
+        pub zoom_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub zoom_label: TemplateChild<gtk::Label>,
 
         #[template_child]
         pub guidelines: TemplateChild<crate::GuidelinesBin>,
@@ -131,6 +139,48 @@ mod imp {
             } else {
                 obj.remove_css_class("mobile");
             }
+        }
+
+        /// Toggles between the whole picture and twofold zoom.
+        #[template_callback]
+        fn on_zoom_button_clicked(&self) {
+            let zoom = if self.viewfinder.zoom() > 1.0 {
+                1.0
+            } else {
+                2.0
+            };
+            self.viewfinder.set_zoom(zoom);
+        }
+
+        fn setup_zoom(&self) {
+            let obj = self.obj();
+
+            // The controls lie on top of the viewfinder, so the gesture is on what contains both.
+            let start = Rc::new(Cell::new(1.0));
+            let gesture = gtk::GestureZoom::new();
+            gesture.connect_begin(glib::clone!(
+                #[weak]
+                obj,
+                #[strong]
+                start,
+                move |gesture, _| {
+                    start.set(obj.imp().viewfinder.zoom());
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                }
+            ));
+            gesture.connect_scale_changed(glib::clone!(
+                #[weak]
+                obj,
+                move |_, scale| obj.imp().viewfinder.set_zoom(start.get() * scale)
+            ));
+            self.overlay.add_controller(gesture);
+
+            self.viewfinder.connect_zoom_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |_| obj.update_zoom_button()
+            ));
+            obj.update_zoom_button();
         }
     }
 
@@ -213,6 +263,8 @@ mod imp {
                     }
                 }
             ));
+
+            self.setup_zoom();
 
             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
 
@@ -484,6 +536,7 @@ impl Camera {
             self.stop_recording();
         }
 
+        imp.viewfinder.set_zoom(1.0);
         imp.viewfinder.set_camera(camera);
     }
 
@@ -593,6 +646,23 @@ impl Camera {
         } else {
             window.uninhibit();
         }
+    }
+
+    /// Multiplies the zoom, `None` goes back to the whole picture.
+    pub fn change_zoom(&self, factor: Option<f64>) {
+        let viewfinder = &self.imp().viewfinder;
+        viewfinder.set_zoom(factor.map_or(1.0, |factor| viewfinder.zoom() * factor));
+    }
+
+    fn update_zoom_button(&self) {
+        let imp = self.imp();
+
+        let label = utils::format_zoom(imp.viewfinder.zoom());
+        // TRANSLATORS the name of a button for screen readers, {zoom} is for example 2×
+        let name = gettext("Zoom {zoom}").replace("{zoom}", &label);
+        imp.zoom_label.set_label(&label);
+        imp.zoom_button
+            .update_property(&[gtk::accessible::Property::Label(&name)]);
     }
 
     pub fn toggle_guidelines(&self) {

@@ -138,6 +138,15 @@ mod imp {
 
                 imp.camera.toggle_guidelines();
             });
+            for (action, factor) in [
+                ("win.zoom-in", Some(1.25)),
+                ("win.zoom-out", Some(1.0 / 1.25)),
+                ("win.zoom-reset", None),
+            ] {
+                klass.install_action(action, None, move |window, _, _| {
+                    window.imp().camera.change_zoom(factor);
+                });
+            }
             klass.install_action("win.preferences", None, |window, _, _| {
                 window.show_preferences_window();
             });

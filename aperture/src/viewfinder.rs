@@ -11,6 +11,7 @@ use gtk::{gdk, gio, glib, graphene};
 use crate::VideoFormat;
 use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
+use crate::zoom::ZoomFilter;
 
 /// Default bitrate
 ///
@@ -19,6 +20,7 @@ use crate::code_detector::QrCodeDetector;
 /// [`crate::utils::caps::recording_bitrate`].
 const DEFAULT_BITRATE: u32 = 2048;
 const PROVIDER_TIMEOUT: u64 = 2;
+const MAXIMUM_ZOOM: f64 = 4.0;
 
 #[derive(Debug)]
 enum StateChangeState {
@@ -54,6 +56,9 @@ mod imp {
         video_format: Cell<VideoFormat>,
         #[property(get, set = Self::set_enable_hw_encoding, explicit_notify)]
         enable_hw_encoding: Cell<bool>,
+        #[property(get = Self::zoom, set = Self::set_zoom, explicit_notify, minimum = 1.0, maximum = MAXIMUM_ZOOM, default = 1.0)]
+        zoom: Cell<f64>,
+        zoom_filters: OnceCell<[ZoomFilter; 2]>,
 
         pub qrcode_branch: RefCell<Option<gst::Element>>,
         pub devices: OnceCell<crate::DeviceProvider>,
@@ -208,6 +213,24 @@ mod imp {
             }
         }
 
+        fn zoom(&self) -> f64 {
+            self.zoom.get().max(1.0)
+        }
+
+        fn set_zoom(&self, zoom: f64) {
+            let zoom = zoom.clamp(1.0, MAXIMUM_ZOOM);
+            if zoom == self.zoom() {
+                return;
+            }
+
+            self.zoom.set(zoom);
+            for filter in self.zoom_filters.get().into_iter().flatten() {
+                filter.set_zoom(zoom);
+            }
+            self.obj().queue_draw();
+            self.obj().notify_zoom();
+        }
+
         fn set_enable_hw_encoding(&self, value: bool) {
             let obj = self.obj();
 
@@ -323,10 +346,8 @@ mod imp {
             tee.add_branch(&sink);
             camerabin.set_property("viewfinder-sink", &tee);
 
-            let videoconvert_video = gst::ElementFactory::make("videoconvert")
-                .build()
-                .expect("Missing GStreamer Base Plug-ins");
-            camerabin.set_property("video-filter", &videoconvert_video);
+            let video_filter = ZoomFilter::scaling().expect("Missing GStreamer Plug-ins");
+            camerabin.set_property("video-filter", video_filter.element());
 
             let caps_video = gst_video::video_make_raw_caps(&[
                 gst_video::VideoFormat::I420,
@@ -335,10 +356,9 @@ mod imp {
             .build();
             camerabin.set_property("video-capture-caps", caps_video);
 
-            let videoconvert_image = gst::ElementFactory::make("videoconvert")
-                .build()
-                .expect("Missing GStreamer Base Plug-ins");
-            camerabin.set_property("image-filter", &videoconvert_image);
+            let image_filter = ZoomFilter::cropping().expect("Missing GStreamer Plug-ins");
+            camerabin.set_property("image-filter", image_filter.element());
+            self.zoom_filters.set([video_filter, image_filter]).unwrap();
 
             self.sink_paintable.set(paintablesink).unwrap();
 
@@ -460,6 +480,25 @@ mod imp {
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let zoom = self.zoom() as f32;
+            let zooms = zoom > 1.0 && self.obj().aspect_ratio() > 0.0;
+            if zooms {
+                // Show what a capture will have: the frame stays as large as it is.
+                let (width, height) = (self.obj().width() as f32, self.obj().height() as f32);
+                let frame = fit(width, height, self.obj().aspect_ratio() as f32);
+                let (x, y) = (width / 2.0, height / 2.0);
+
+                snapshot.append_color(
+                    &gtk::gdk::RGBA::BLACK,
+                    &graphene::Rect::new(0.0, 0.0, width, height),
+                );
+                snapshot.push_clip(&frame);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(x, y));
+                snapshot.scale(zoom, zoom);
+                snapshot.translate(&graphene::Point::new(-x, -y));
+            }
+
             if self.is_front_camera.get() {
                 let w = self.obj().width() as f32;
                 snapshot.save();
@@ -469,6 +508,11 @@ mod imp {
                 snapshot.restore();
             } else {
                 self.parent_snapshot(snapshot);
+            }
+
+            if zooms {
+                snapshot.restore();
+                snapshot.pop();
             }
         }
     }
@@ -512,6 +556,12 @@ glib::wrapper! {
     /// Whether to enable hardware video encoding.
     /// `[crate::is_hardware_encoding_supported]` can be used to detect whether
     /// the system supports hardware encoding for a given format.
+    ///
+    ///  Readable | Writable
+    ///
+    /// #### `zoom`
+    /// The digital zoom of the preview, of pictures and of recordings, from 1 to 4. Pictures are
+    /// cropped and not scaled up; recordings keep their size, also when the zoom changes meanwhile.
     ///
     ///  Readable | Writable
     ///
@@ -1425,6 +1475,18 @@ impl Viewfinder {
     }
 }
 
+/// The centred rectangle of the given aspect ratio that fits into an area.
+fn fit(width: f32, height: f32, aspect_ratio: f32) -> graphene::Rect {
+    let fit_width = width.min(height * aspect_ratio);
+    let fit_height = fit_width / aspect_ratio;
+    graphene::Rect::new(
+        (width - fit_width) / 2.0,
+        (height - fit_height) / 2.0,
+        fit_width,
+        fit_height,
+    )
+}
+
 fn create_qrcode_bin() -> Result<gst::Element, glib::BoolError> {
     let bin = gst::Bin::new();
 
@@ -1534,6 +1596,18 @@ fn with_device_rotation(orientation: &str, device: u32, front: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fit() {
+        assert_eq!(
+            fit(360.0, 780.0, 2.0),
+            graphene::Rect::new(0.0, 300.0, 360.0, 180.0)
+        );
+        assert_eq!(
+            fit(780.0, 360.0, 0.5),
+            graphene::Rect::new(300.0, 0.0, 180.0, 360.0)
+        );
+    }
 
     #[test]
     fn test_with_device_rotation() {

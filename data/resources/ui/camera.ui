@@ -98,24 +98,7 @@
                 <property name="content">
                   <object class="GtkWindowHandle">
                     <child>
-                      <object class="GtkOverlay">
-                        <child type="overlay">
-                          <object class="GtkRevealer" id="recording_revealer">
-                            <property name="halign">center</property>
-                            <property name="valign">end</property>
-                            <property name="transition-type">crossfade</property>
-                            <child>
-                              <object class="GtkLabel" id="recording_label">
-                                <style>
-                                  <class name="recording-label"/>
-                                  <class name="heading"/>
-                                  <class name="numeric"/>
-                                  <class name="osd"/>
-                                </style>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
+                      <object class="GtkOverlay" id="overlay">
                         <child type="overlay">
                           <object class="AdwMultiLayoutView" id="multi_layout_view">
                             <child type="countdown-button">
@@ -499,6 +482,48 @@
                                     </child>
                                   </object>
                                 </property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child type="overlay">
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">12</property>
+                            <property name="halign">center</property>
+                            <property name="valign">end</property>
+                            <style>
+                              <class name="status"/>
+                            </style>
+                            <child>
+                              <object class="GtkRevealer" id="recording_revealer">
+                                <property name="transition-type">crossfade</property>
+                                <child>
+                                  <object class="GtkLabel" id="recording_label">
+                                    <style>
+                                      <class name="recording-label"/>
+                                      <class name="heading"/>
+                                      <class name="numeric"/>
+                                      <class name="osd"/>
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="zoom_button">
+                                <property name="halign">center</property>
+                                <property name="tooltip-text" translatable="yes">Zoom</property>
+                                <signal name="clicked" handler="on_zoom_button_clicked" swapped="yes"/>
+                                <child>
+                                  <object class="GtkLabel" id="zoom_label"/>
+                                </child>
+                                <style>
+                                  <class name="zoombutton"/>
+                                  <class name="circular"/>
+                                  <class name="numeric"/>
+                                  <class name="osd"/>
+                                </style>
                               </object>
                             </child>
                           </object>

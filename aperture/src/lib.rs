@@ -27,6 +27,7 @@ mod error;
 mod pipeline_tee;
 mod utils;
 mod viewfinder;
+mod zoom;
 
 pub use camera::Camera;
 pub use device_provider::DeviceProvider;

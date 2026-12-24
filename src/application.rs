@@ -142,5 +142,11 @@ impl Application {
         self.set_accels_for_action("win.take-picture", &["t"]);
         self.set_accels_for_action("win.toggle-gallery", &["<Control>g"]);
         self.set_accels_for_action("win.toggle-guidelines", &["c"]);
+        self.set_accels_for_action(
+            "win.zoom-in",
+            &["<Control>plus", "<Control>equal", "<Control>KP_Add"],
+        );
+        self.set_accels_for_action("win.zoom-out", &["<Control>minus", "<Control>KP_Subtract"]);
+        self.set_accels_for_action("win.zoom-reset", &["<Control>0", "<Control>KP_0"]);
     }
 }

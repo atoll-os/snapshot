@@ -63,6 +63,24 @@
             <property name="accelerator">C</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Zoom In</property>
+            <property name="action-name">win.zoom-in</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Zoom Out</property>
+            <property name="action-name">win.zoom-out</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Reset Zoom</property>
+            <property name="action-name">win.zoom-reset</property>
+          </object>
+        </child>
       </object>
     </child>
     <child>

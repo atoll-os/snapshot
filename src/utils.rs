@@ -145,3 +145,30 @@ pub fn gallery_item_menu(is_picture: bool) -> gio::Menu {
 
     menu
 }
+
+/// A zoom factor for people: with one decimal, if there is something to tell.
+pub fn format_zoom(zoom: f64) -> String {
+    let tenths = (zoom * 10.0).round() as u32;
+    let (whole, tenth) = (tenths / 10, tenths % 10);
+    if tenth == 0 {
+        format!("{whole}×")
+    } else {
+        // TRANSLATORS a zoom factor, as in 1.5×. Use the decimal separator of your language
+        gettext("{whole}.{tenth}×")
+            .replace("{whole}", &whole.to_string())
+            .replace("{tenth}", &tenth.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_zoom() {
+        assert_eq!(format_zoom(1.0), "1×");
+        assert_eq!(format_zoom(1.04), "1×");
+        assert_eq!(format_zoom(1.96), "2×");
+        assert_eq!(format_zoom(2.5), "2.5×");
+    }
+}
