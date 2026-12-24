@@ -459,6 +459,62 @@ msgstr ""
 "Jürgen Benvenuti <gastornis@posteo.org>\n"
 "Christian Kirbach <christian.kirbach@gmail.com>"
 
+#: data/resources/ui/camera.ui
+msgid "Zoom"
+msgstr "Zoom"
+
+#: src/widgets/camera.rs
+msgid "Zoom {zoom}"
+msgstr "Zoom {zoom}"
+
+#: src/utils.rs
+msgid "{whole}.{tenth}×"
+msgstr "{whole},{tenth}×"
+
+#: data/resources/ui/shortcuts.ui
+msgctxt "shortcut window"
+msgid "Zoom In"
+msgstr "Vergrößern"
+
+#: data/resources/ui/shortcuts.ui
+msgctxt "shortcut window"
+msgid "Zoom Out"
+msgstr "Verkleinern"
+
+#: data/resources/ui/shortcuts.ui
+msgctxt "shortcut window"
+msgid "Reset Zoom"
+msgstr "Zoom zurücksetzen"
+
+#: data/resources/ui/shortcuts.ui
+msgctxt "shortcut window"
+msgid "Delete"
+msgstr "Löschen"
+
+#: data/resources/ui/gallery.ui
+msgid "Share"
+msgstr "Teilen"
+
+#: data/resources/ui/gallery.ui
+msgid "Delete"
+msgstr "Löschen"
+
+#: src/utils.rs
+msgid "Send by _Email"
+msgstr "Als _E-Mail senden"
+
+#: src/utils.rs
+msgid "_Open With…"
+msgstr "Ö_ffnen mit …"
+
+#: src/widgets/gallery.rs
+msgid "_Undo"
+msgstr "_Rückgängig"
+
+#: src/widgets/gallery.rs
+msgid "Could not open an email app"
+msgstr "E-Mail-Anwendung konnte nicht geöffnet werden"
+
 #~ msgid "Video format"
 #~ msgstr "Videoformat"
 
