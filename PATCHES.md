@@ -31,9 +31,9 @@ with its features `email` and `open_uri`.
 stay in memory, the order of the modes.
 
 `tests/phone/run.sh` uses the installed app with virtual fingers at 360x780, with two cameras in a PipeWire of its own
-and mocks of the lock screen, the sensor, the screen, the volume keys and the portals. It needs `mutter`, `gjs`, `pipewire`,
-`wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer plugins. `APP=/usr/bin/snapshot tests/phone/run.sh` runs the same
-with Debian's app, which has to fail.
+and mocks of the lock screen, the sensor, the screen, the volume keys and the portals. It needs `mutter`, `gjs`,
+`gir1.2-gtk-4.0`, `pipewire`, `wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer plugins.
+`APP=/usr/bin/snapshot tests/phone/run.sh` runs the same with Debian's app, which has to fail.
 
 The tests draw with Cairo (`GSK_RENDERER=cairo`): with software GL in a container both the unchanged and this app crash
 when they take a picture.

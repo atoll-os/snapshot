@@ -99,11 +99,23 @@ volume() {
  drive key 0xff1b wait 500; is "closed" "$(press 3)" "key app"; is "another picture" "$(count Pictures/Camera)" 2
  mock '{"shell":false}'; mock '{}'; is "after a restart of the shell" "$(press 4)" "key app"
  mock '{"locked":true,"refuse":true}'; mock '{"refuse":true}'; mock '{}'; sleep 1; is "unlocked, and refused at first" "$(press 10)" "key app"
- drive key 0x72 wait 500; press 6 >/dev/null; sleep 1; press 7 >/dev/null; sleep 1
- is "a video" "$(size "$HOME"/Videos/Camera/*)" 1280x720; is "no more pictures" "$(count Pictures/Camera)" 4
+ drive key 0x72 wait 500; press 6 >/dev/null; sleep 1; press 7 >/dev/null
+ # the end of the file is written after the recording stopped
+ local i video; for i in $(seq 100); do video=$(size "$HOME"/Videos/Camera/*); [ "$video" = 1280x720 ] && break; sleep .1; done
+ [ "$video" = 1280x720 ] || video="not whole after 10 s, $(stat -c %s "$HOME"/Videos/Camera/* 2>&1) bytes: $video"
+ is "a video" "$video" 1280x720; is "no more pictures" "$(count Pictures/Camera)" 4
  drive tap $GALLERY wait 900; is "for the volume in the gallery" "$(press 5)" "key volume"; drive tap 23 23 wait 1200
- gjs -c 'const Gtk = imports.gi.Gtk; Gtk.init(); new Gtk.Window({visible: true}); imports.gi.GLib.MainLoop.new(null, false).run()' & local other=$!
- sleep 1.5; is "for the volume behind another window" "$(press 8)" "key volume"
+ # another window, which says when it is in front
+ local log=$XDG_RUNTIME_DIR/other.log other
+ gjs -c 'imports.gi.versions.Gtk = "4.0"; const Gtk = imports.gi.Gtk; Gtk.init(); const w = new Gtk.Window();
+  w.connect("map", () => print("open")); w.connect("notify::is-active", () => w.is_active && print("in front")); w.present();
+  imports.gi.GLib.MainLoop.new(null, false).run()' >"$log" 2>&1 & other=$!
+ for i in $(seq 150); do grep -q "^in front" "$log" && break; kill -0 $other 2>/dev/null || break; sleep .1; done
+ if ! grep -q "^in front" "$log"; then
+  grep -q "^open" "$log" && echo "FAIL the other window did not come to the front:" || echo "FAIL the other window did not open:"
+  sed 's/^/     /' "$log"; FAILED=1; kill $other 2>/dev/null; return
+ fi
+ sleep .5; is "for the volume behind another window" "$(press 8)" "key volume"
  kill $other; sleep 1; is "in front again" "$(press 9)" "key app"
 }
 "$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
