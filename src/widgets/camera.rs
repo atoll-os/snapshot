@@ -626,6 +626,16 @@ impl Camera {
         self.imp().viewfinder.start_stream();
     }
 
+    pub fn page_visible(&self) -> bool {
+        self.imp().page_visible.get()
+    }
+
+    pub fn connect_recording_done<F: Fn() + 'static>(&self, f: F) {
+        self.imp()
+            .viewfinder
+            .connect_recording_done(move |_, _| f());
+    }
+
     pub fn set_page_visible(&self, visible: bool) {
         self.imp().page_visible.set(visible);
         self.update_idle_inhibit();

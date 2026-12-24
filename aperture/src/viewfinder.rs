@@ -58,6 +58,8 @@ mod imp {
         enable_hw_encoding: Cell<bool>,
         #[property(get = Self::zoom, set = Self::set_zoom, explicit_notify, minimum = 1.0, maximum = MAXIMUM_ZOOM, default = 1.0)]
         zoom: Cell<f64>,
+        /// Whether the application stopped the stream
+        pub is_stopped: Cell<bool>,
         zoom_filters: OnceCell<[ZoomFilter; 2]>,
 
         pub qrcode_branch: RefCell<Option<gst::Element>>,
@@ -176,7 +178,7 @@ mod imp {
                     gst::State::Playing | gst::State::Paused
                 )
             {
-                obj.stop_stream();
+                obj.halt_stream();
             }
 
             if let Some(camera) = camera
@@ -189,7 +191,7 @@ mod imp {
             obj.setup_recording();
 
             if obj.is_realized() && matches!(obj.state(), ViewfinderState::Ready) {
-                obj.start_stream();
+                obj.resume_stream();
             }
 
             obj.notify_camera();
@@ -468,13 +470,13 @@ mod imp {
 
             if matches!(self.obj().state(), ViewfinderState::Ready) {
                 log::debug!("Viewfinder realized: starting stream");
-                self.obj().start_stream();
+                self.obj().resume_stream();
             }
         }
 
         fn unrealize(&self) {
             log::debug!("Viewfinder unrealized: stopping stream");
-            self.obj().stop_stream();
+            self.obj().halt_stream();
 
             self.parent_unrealize();
         }
@@ -780,11 +782,25 @@ impl Viewfinder {
 
     /// Starts the viewfinder.
     pub fn start_stream(&self) {
+        self.imp().is_stopped.set(false);
+        self.resume_stream();
+    }
+
+    /// Starts the stream, unless the application stopped it.
+    fn resume_stream(&self) {
+        if self.imp().is_stopped.get() {
+            log::debug!("Not starting the stream, it was stopped");
+            return;
+        }
+
         self.claim_accelerometer();
         glib::spawn_future_local(glib::clone!(
             #[weak(rename_to = obj)]
             self,
             async move {
+                if obj.imp().is_stopped.get() {
+                    return;
+                }
                 obj.change_state_inner(gst::State::Playing).await;
             }
         ));
@@ -851,8 +867,14 @@ impl Viewfinder {
 
     /// Stops the viewfinder.
     ///
-    /// A black frame will be shown after this methods has been called.
+    /// A black frame will be shown after this methods has been called. The camera stays off until
+    /// [`start_stream`](Self::start_stream), also when another one is set.
     pub fn stop_stream(&self) {
+        self.imp().is_stopped.set(true);
+        self.halt_stream();
+    }
+
+    fn halt_stream(&self) {
         self.release_accelerometer();
         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
             log::error!("Could not pause camerabin: {err}");
@@ -1466,9 +1488,9 @@ impl Viewfinder {
             self.imp().camerabin().current_state(),
             gst::State::Playing | gst::State::Paused
         ) {
-            self.stop_stream();
+            self.halt_stream();
             self.setup_recording();
-            self.start_stream();
+            self.resume_stream();
         } else {
             self.setup_recording();
         }

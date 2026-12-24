@@ -38,6 +38,10 @@ mod imp {
         pub is_active_handle: RefCell<Option<glib::SignalHandlerId>>,
 
         pub inhibit_cookie: Cell<Option<u32>>,
+
+        pub camera_page_hidden: Cell<bool>,
+        pub screen_locked: Cell<bool>,
+        pub screen_lock_watch: RefCell<Option<gio::SignalSubscription>>,
     }
 
     impl Default for Window {
@@ -55,6 +59,10 @@ mod imp {
                 is_active_handle: Default::default(),
 
                 inhibit_cookie: Default::default(),
+
+                camera_page_hidden: Default::default(),
+                screen_locked: Default::default(),
+                screen_lock_watch: Default::default(),
             }
         }
     }
@@ -79,9 +87,8 @@ mod imp {
                 self.camera.stop_recording();
             }
 
-            log::debug!("Camera page hidden: stopping stream");
-            self.camera.set_page_visible(false);
-            self.camera.stop_stream();
+            self.camera_page_hidden.set(true);
+            obj.update_stream();
 
             match obj.capture_mode() {
                 CaptureMode::Picture => obj.set_shutter_mode(crate::ShutterMode::Picture),
@@ -94,9 +101,8 @@ mod imp {
 
         #[template_callback]
         fn on_camera_page_showing(&self) {
-            log::debug!("Camera page showing: starting stream");
-            self.camera.set_page_visible(true);
-            self.camera.start_stream();
+            self.camera_page_hidden.set(false);
+            self.obj().update_stream();
             self.obj().set_shutter_enabled(true);
         }
     }
@@ -204,18 +210,17 @@ mod imp {
                 }
             ));
 
-            obj.connect_suspended_notify(|window| {
-                let imp = window.imp();
-                if window.is_suspended() && !imp.camera.is_recording_active() {
-                    log::debug!("Window suspended: stopping stream");
-                    imp.camera.set_page_visible(false);
-                    imp.camera.stop_stream();
-                } else {
-                    log::debug!("Window un-suspended: starting stream");
-                    imp.camera.set_page_visible(true);
-                    imp.camera.start_stream();
-                }
-            });
+            obj.connect_suspended_notify(|window| window.update_stream());
+            self.camera.connect_recording_done(glib::clone!(
+                #[weak]
+                obj,
+                move || obj.update_stream()
+            ));
+            glib::spawn_future_local(glib::clone!(
+                #[weak]
+                obj,
+                async move { obj.watch_screen_lock().await }
+            ));
 
             // Load latest window state
             obj.load_window_size();
@@ -279,6 +284,78 @@ glib::wrapper! {
 impl Window {
     pub fn new(app: &Application) -> Self {
         glib::Object::builder().property("application", app).build()
+    }
+
+    /// Lets the camera run only while someone can see the viewfinder, or for a recording.
+    fn update_stream(&self) {
+        let imp = self.imp();
+
+        let visible =
+            !imp.camera_page_hidden.get() && !imp.screen_locked.get() && !self.is_suspended();
+        if visible == imp.camera.page_visible() || (!visible && imp.camera.is_recording_active()) {
+            return;
+        }
+
+        imp.camera.set_page_visible(visible);
+        if visible {
+            log::debug!("Viewfinder visible: starting stream");
+            imp.camera.start_stream();
+        } else {
+            log::debug!("Viewfinder not visible: stopping stream");
+            imp.camera.stop_stream();
+        }
+    }
+
+    /// The compositor doesn't have to suspend the windows behind the lock screen, and it takes a
+    /// while when it does.
+    async fn watch_screen_lock(&self) {
+        let connection = match gio::bus_get_future(gio::BusType::Session).await {
+            Ok(connection) => connection,
+            Err(err) => {
+                log::warn!("Can't tell when the screen is locked: {err}");
+                return;
+            }
+        };
+        let watch = connection.subscribe_to_signal(
+            None,
+            Some("org.gnome.ScreenSaver"),
+            Some("ActiveChanged"),
+            Some("/org/gnome/ScreenSaver"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |signal| {
+                    if let Some((locked,)) = signal.parameters.get::<(bool,)>() {
+                        window.imp().screen_locked.set(locked);
+                        window.update_stream();
+                    }
+                }
+            ),
+        );
+        self.imp().screen_lock_watch.replace(Some(watch));
+
+        let locked = connection
+            .call_future(
+                Some("org.gnome.ScreenSaver"),
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "GetActive",
+                None,
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                -1,
+            )
+            .await;
+        match locked.map(|locked| locked.get::<(bool,)>()) {
+            Ok(Some((true,))) => {
+                self.imp().screen_locked.set(true);
+                self.update_stream();
+            }
+            Ok(_) => (),
+            Err(err) => log::warn!("Can't tell whether the screen is locked: {err}"),
+        }
     }
 
     fn setup_gactions(&self) {
