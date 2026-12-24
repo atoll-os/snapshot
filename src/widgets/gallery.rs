@@ -38,6 +38,10 @@ mod imp {
         pub current_item: RefCell<Option<crate::GalleryItem>>,
         /// Leaves the finger to a picture that is zoomed in
         pub swipe_binding: RefCell<Option<glib::Binding>>,
+
+        /// Items whose files are still there, as that can be undone
+        pub deleted: RefCell<Vec<crate::GalleryItem>>,
+        pub delete_toast: RefCell<Option<adw::Toast>>,
     }
 
     #[glib::object_subclass]
@@ -68,8 +72,8 @@ mod imp {
                     log::error!("Could not copy gallery item: {err}");
                 }
             });
-            klass.install_action_async("gallery.delete", None, async |widget, _, _| {
-                if let Err(err) = widget.delete().await {
+            klass.install_action("gallery.delete", None, |widget, _, _| {
+                if let Err(err) = widget.delete() {
                     log::error!("Could not delete gallery item: {err}");
                 }
             });
@@ -95,6 +99,11 @@ mod imp {
                 "gallery.previous",
             );
 
+            klass.add_binding_action(
+                gdk::Key::Delete,
+                gdk::ModifierType::NO_MODIFIER_MASK,
+                "gallery.delete",
+            );
             klass.add_binding_action(
                 gdk::Key::Escape,
                 gdk::ModifierType::NO_MODIFIER_MASK,
@@ -499,36 +508,116 @@ impl Gallery {
         }
     }
 
-    async fn delete(&self) -> anyhow::Result<()> {
+    /// Takes the current item out of the gallery. The file goes to the trash when it is too late to
+    /// undo that.
+    fn delete(&self) -> anyhow::Result<()> {
         let imp = self.imp();
 
-        if let Some(item) = imp.sliding_view.current_page() {
-            let is_last = imp
-                .sliding_view
-                .pages()
-                .first()
-                .is_some_and(|page| page == &item);
+        // Only the last deletion can be undone, or the toasts would pile up.
+        if let Some(toast) = imp.delete_toast.take() {
+            toast.dismiss();
+        }
 
-            imp.sliding_view.remove(&item);
-
-            let file = item.file();
-            file.delete_future(glib::Priority::default()).await?;
-
-            let window = self.root().and_downcast::<crate::Window>().unwrap();
-            if item.is_picture() {
-                window.send_toast(&gettext("Picture deleted"));
-            } else {
-                window.send_toast(&gettext("Video deleted"));
-            }
-            self.load_neighbor_pages();
-
-            self.emit_item_removed(is_last);
-
-            Ok(())
-        } else {
+        let Some(item) = imp.sliding_view.current_page() else {
             anyhow::bail!("Sliding view does not currently have a page");
+        };
+        let is_last = imp
+            .sliding_view
+            .pages()
+            .first()
+            .is_some_and(|page| page == &item);
+        let next = imp.sliding_view.next_page();
+
+        imp.sliding_view.remove(&item);
+        imp.deleted.borrow_mut().push(item.clone());
+
+        let toast = adw::Toast::new(&if item.is_picture() {
+            gettext("Picture deleted")
+        } else {
+            gettext("Video deleted")
+        });
+        toast.set_button_label(Some(&gettext("_Undo")));
+        toast.connect_button_clicked(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            #[weak]
+            item,
+            move |_| obj.undo_delete(&item, next.as_ref())
+        ));
+        toast.connect_dismissed(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            #[strong]
+            item,
+            move |_| {
+                if obj.take_deleted(&item) {
+                    let file = item.file();
+                    glib::spawn_future_local(async move {
+                        if let Err(err) = trash(&file).await {
+                            log::error!("Could not delete gallery item: {err}");
+                        }
+                    });
+                }
+            }
+        ));
+        imp.delete_toast.replace(Some(toast.clone()));
+
+        let window = self.root().and_downcast::<crate::Window>().unwrap();
+        window.add_toast(toast);
+
+        self.load_neighbor_pages();
+        self.emit_item_removed(is_last);
+
+        Ok(())
+    }
+
+    /// Puts an item back to where it was: in front of `next`.
+    fn undo_delete(&self, item: &crate::GalleryItem, next: Option<&crate::GalleryItem>) {
+        if !self.take_deleted(item) {
+            return;
+        }
+
+        let sliding_view = &self.imp().sliding_view;
+        let pages = sliding_view.pages();
+        let index = pages
+            .iter()
+            .position(|page| Some(page) == next)
+            .unwrap_or(pages.len());
+        sliding_view.insert(item, index);
+        sliding_view.scroll_to(item);
+        if index == 0 {
+            self.emit_item_added(item);
         }
     }
+
+    fn take_deleted(&self, item: &crate::GalleryItem) -> bool {
+        let mut deleted = self.imp().deleted.borrow_mut();
+        let len = deleted.len();
+        deleted.retain(|other| other != item);
+        deleted.len() < len
+    }
+
+    /// Deletes right away what still could be undone, for when the app quits.
+    pub fn finish_deleting(&self) {
+        for item in self.imp().deleted.take() {
+            let file = item.file();
+            if let Err(err) = file
+                .trash(gio::Cancellable::NONE)
+                .or_else(|_| file.delete(gio::Cancellable::NONE))
+            {
+                log::error!("Could not delete gallery item: {err}");
+            }
+        }
+    }
+}
+
+/// Moves a file to the trash. Not all filesystems have one.
+async fn trash(file: &gio::File) -> Result<(), glib::Error> {
+    if let Err(err) = file.trash_future(glib::Priority::default()).await {
+        log::debug!("Could not move to the trash: {err}");
+        file.delete_future(glib::Priority::default()).await?;
+    }
+    Ok(())
 }
 
 /// Whether the page at `index` stays in memory while the one at `current` is shown.

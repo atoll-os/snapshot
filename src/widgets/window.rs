@@ -62,6 +62,16 @@ mod imp {
     #[gtk::template_callbacks]
     impl Window {
         #[template_callback]
+        fn on_narrow(&self) {
+            self.toast_overlay.add_css_class("narrow");
+        }
+
+        #[template_callback]
+        fn on_wide(&self) {
+            self.toast_overlay.remove_css_class("narrow");
+        }
+
+        #[template_callback]
         fn on_camera_page_hidden(&self) {
             let obj = self.obj();
 
@@ -248,6 +258,8 @@ mod imp {
             if let Err(err) = window.save_window_size() {
                 log::warn!("Failed to save window state, {err:?}");
             }
+
+            window.finish();
 
             // Pass close request on to the parent
             self.parent_close_request()
@@ -467,8 +479,16 @@ impl Window {
     }
 
     pub fn send_toast(&self, text: &str) {
-        let toast = adw::Toast::new(text);
+        self.add_toast(adw::Toast::new(text));
+    }
+
+    pub fn add_toast(&self, toast: adw::Toast) {
         self.imp().toast_overlay.add_toast(toast);
+    }
+
+    /// Finishes what can't wait until after the window is gone.
+    pub fn finish(&self) {
+        self.imp().gallery.finish_deleting();
     }
 
     pub fn set_shutter_enabled(&self, enabled: bool) {

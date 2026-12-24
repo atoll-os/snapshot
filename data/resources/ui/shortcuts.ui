@@ -104,6 +104,12 @@
             <property name="accelerator">Left</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Delete</property>
+            <property name="accelerator">Delete</property>
+          </object>
+        </child>
       </object>
     </child>
   </object>

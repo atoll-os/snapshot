@@ -74,6 +74,17 @@ mod imp {
             window.present();
         }
 
+        fn shutdown(&self) {
+            // Quitting doesn't close the windows.
+            for window in self.obj().windows() {
+                if let Some(window) = window.downcast_ref::<crate::Window>() {
+                    window.finish();
+                }
+            }
+
+            self.parent_shutdown();
+        }
+
         fn startup(&self) {
             info!("Snapshot ({APP_ID})");
             if IS_DEVEL {
