@@ -65,6 +65,34 @@ A wide window only gets the zoom button and the larger menu of a picture.
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
 
+## Recording on the OnePlus 6T, measured
+
+`tests/phone/record-bench.py` on 2026-12-25, five seconds a run with the back camera, without preview and sound:
+
+| | fps | gaps | one frame takes the encoder | queue |
+| --- | --- | --- | --- | --- |
+| camera alone, 1080p | 29.9 | none | | |
+| `openh264enc`, as in 51.0-2+atoll1 | 16.4 | 8 of about 300 ms | 58 ms | 3.9 of 4 frames |
+| the same, queue of 20 frames | 20.3 | 6 | | |
+| `openh264enc` "low" | 19.0 | 8 | | |
+| `x264enc` "ultrafast" | 29.9 | none | | 0.6, at most 2 |
+| `x264enc` "ultrafast", 720p | 29.9 | none | | |
+
+"ultrafast" takes 324 % CPU of the whole phone in 1080p, at 73 °C, and 204 % in 720p, at 62 °C. 1080p stays.
+
+**Why a gap is nine frames long and not one.** Read in the source of PipeWire 1.6.12 and libcamera, not tried:
+
+- libcamera's simple pipeline doesn't stop. Without a free buffer it drops the frame and goes on with the next.
+- PipeWire's camera gets buffers back only while the graph runs, one each time (`impl_node_process_input()` in
+  `stream.c`), and the camera itself starts each run, with a finished frame. When the app holds all buffers there is no
+  frame, so no run, and buffers the app has given back wait in a list.
+- PipeWire's `main` has a remedy, bf3951eb0daa (2026-09-07): `pipewiresrc` copies a frame before it hands out the last
+  buffer. Its message describes the same standstill. 1.6.12 in Debian sid doesn't have it.
+- Open: what ends the standstill after nine frames. The camera asks for eight buffers, which may be why.
+
+The recording no longer gets there, so this app needs no patch of PipeWire. Another app that holds on to the frames of
+`pipewiresrc` can still run into it until Debian has a release with the remedy.
+
 ## Left out
 
 - **Camera over the lock screen.** The shell would have to show one app without unlocking, and the app a gallery with only
