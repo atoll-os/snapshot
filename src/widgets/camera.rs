@@ -65,6 +65,8 @@ mod imp {
 
         #[template_child]
         pub viewfinder: TemplateChild<aperture::Viewfinder>,
+        /// Whether to start another recording when the one that is ending has ended
+        pub records_again: Cell<bool>,
         #[template_child]
         pub flash_bin: TemplateChild<crate::FlashBin>,
         #[template_child]
@@ -546,8 +548,19 @@ impl Camera {
         Ok(())
     }
 
+    /// Whether a recording was stopped and its file is not finished yet.
+    pub fn is_stopping_recording(&self) -> bool {
+        self.imp().viewfinder.is_stopping_recording()
+    }
+
+    /// Starts a recording as soon as the one that is ending has ended.
+    pub fn record_again(&self) {
+        self.imp().records_again.set(true);
+    }
+
     pub fn stop_recording(&self) {
         let imp = self.imp();
+        imp.records_again.set(false);
         if matches!(imp.viewfinder.state(), aperture::ViewfinderState::Ready)
             && imp.viewfinder.is_recording()
             && let Err(err) = imp.viewfinder.stop_recording()
@@ -674,11 +687,28 @@ impl Camera {
         imp.viewfinder.connect_recording_done(glib::clone!(
             #[weak]
             gallery,
+            #[weak(rename_to = obj)]
+            self,
             move |_, file| {
+                let window = obj.root().and_downcast::<crate::Window>();
                 if let Some(file) = file {
                     gallery.add_video(file);
                 } else {
                     log::error!("Didn't find any file when recording finished!");
+                    if let Some(window) = &window {
+                        window.send_toast(&gettext("Could not record video"));
+                    }
+                }
+
+                if obj.imp().records_again.take() {
+                    glib::spawn_future_local(async move {
+                        if let Err(err) = obj.start_recording().await {
+                            log::error!("Could not record video: {err}");
+                            if let Some(window) = &window {
+                                window.send_toast(&gettext("Could not record video"));
+                            }
+                        }
+                    });
                 }
             }
         ));

@@ -10,7 +10,11 @@
 //! - it has encoded a few frames in this run of the app, see [`test`],
 //! - and it gives a frame soon after a recording starts. If not, the viewfinder starts the recording
 //!   again in software.
+//!
+//! Every recording gets a freshly opened device, see [`Encoder`].
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gst::prelude::*;
@@ -22,7 +26,13 @@ pub(crate) const NAME: &str = "v4l2h264enc";
 /// How long a recording may go without its first encoded frame.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_millis(2500);
 
-/// How long [`test`] and the end of a pipeline with a broken encoder may take.
+/// How long a recording may take to end, with the frames that still wait for the encoder.
+pub(crate) const END_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long the file may take to be finished once it no longer waits for the encoder.
+pub(crate) const FILE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long [`test`] may take, and to open or close the encoder.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The frames per second of a recording.
@@ -38,6 +48,180 @@ pub(crate) enum Trust {
     Testing,
     Works,
     Broken,
+}
+
+/// Runs what may hang in a thread of its own. None if it takes longer than `timeout`.
+pub(crate) async fn off_main<T: Send + 'static>(
+    timeout: Duration,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    std::thread::spawn(move || {
+        // Nobody listens after the timeout
+        let _ = sender.send(run());
+    });
+    glib::future_with_timeout(timeout, receiver)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The encoder of the chip in a camerabin.
+///
+/// camerabin keeps the element and only sets it to READY after a recording, which leaves its device
+/// open. Venus gives no frame of the next recording then. So camerabin may not change its state: it
+/// is opened right before a recording and closed after it. Both may hang.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Encoder(Arc<EncoderState>);
+
+#[derive(Debug, Default)]
+struct EncoderState {
+    element: Mutex<glib::WeakRef<gst::Element>>,
+    /// Whether its queue is set up, see [`Encoder::detach_camera`]
+    is_detached: AtomicBool,
+    has_queued: AtomicBool,
+    has_input: AtomicBool,
+    has_output: AtomicBool,
+    /// Counts the times it was asked to open, so that a late close doesn't close the next recording
+    opened: AtomicU32,
+    /// Held while the state changes
+    changing: Mutex<()>,
+}
+
+impl Encoder {
+    /// Takes charge of the encoder that encodebin adds to `camerabin`.
+    pub(crate) fn watch(&self, camerabin: &gst::Element) {
+        let state = self.0.clone();
+        camerabin.connect("deep-element-added", false, move |args| {
+            let element = args[2].get::<gst::Element>().unwrap();
+            if !is_hardware_encoder(element.upcast_ref()) {
+                return None;
+            }
+            element.set_locked_state(true);
+            for (name, is_input) in [("sink", true), ("src", false)] {
+                let state = state.clone();
+                element.static_pad(name).unwrap().add_probe(
+                    gst::PadProbeType::BUFFER,
+                    move |_, _| {
+                        let seen = if is_input {
+                            &state.has_input
+                        } else {
+                            &state.has_output
+                        };
+                        seen.store(true, Ordering::Relaxed);
+                        gst::PadProbeReturn::Ok
+                    },
+                );
+            }
+            state.is_detached.store(false, Ordering::Relaxed);
+            state.element.lock().unwrap().set(Some(&element));
+            None
+        });
+    }
+
+    fn element(&self) -> Option<gst::Element> {
+        self.0.element.lock().unwrap().upgrade()
+    }
+
+    /// Whether it got a frame since it was opened.
+    pub(crate) fn has_input(&self) -> bool {
+        self.0.has_input.load(Ordering::Relaxed)
+    }
+
+    /// Whether it gave a frame since it was opened.
+    pub(crate) fn has_output(&self) -> bool {
+        self.0.has_output.load(Ordering::Relaxed)
+    }
+
+    /// Opens it for a recording. To run in a thread.
+    pub(crate) fn open(&self) -> impl FnOnce() -> bool + Send + 'static {
+        let encoder = self.clone();
+        self.0.opened.fetch_add(1, Ordering::Relaxed);
+        self.0.has_queued.store(false, Ordering::Relaxed);
+        self.0.has_input.store(false, Ordering::Relaxed);
+        self.0.has_output.store(false, Ordering::Relaxed);
+        move || {
+            let _changing = encoder.0.changing.lock().unwrap();
+            let Some(element) = encoder.element() else {
+                return false;
+            };
+            if !encoder.0.is_detached.swap(true, Ordering::Relaxed) {
+                encoder.detach_camera(&element);
+            }
+            // From NULL, whatever it was left in
+            element.set_state(gst::State::Null).is_ok()
+                && element.set_state(gst::State::Playing).is_ok()
+        }
+    }
+
+    /// Closes it, unless it was opened again meanwhile. To run in a thread.
+    pub(crate) fn close(&self) -> impl FnOnce() -> bool + Send + 'static {
+        let encoder = self.clone();
+        let opened = self.0.opened.load(Ordering::Relaxed);
+        move || {
+            let _changing = encoder.0.changing.lock().unwrap();
+            if encoder.0.opened.load(Ordering::Relaxed) != opened {
+                return true;
+            }
+            encoder
+                .element()
+                .is_none_or(|element| element.set_state(gst::State::Null).is_ok())
+        }
+    }
+
+    /// Keeps an encoder that takes no frames from holding up the camera, and the preview with it.
+    fn detach_camera(&self, element: &gst::Element) {
+        let Some(queue) = queue_before(element) else {
+            log::warn!("No queue before {NAME}");
+            return;
+        };
+        // Drops frames when it is full
+        queue.set_property_from_str("leaky", "upstream");
+        // A query waits in the queue for all frames before it. Only the ones before the first frame
+        // are answered: elements on the camera's side then use buffers of their own
+        let state = self.0.clone();
+        queue.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::QUERY_DOWNSTREAM,
+            move |_, info| match &info.data {
+                Some(gst::PadProbeData::Query(query))
+                    if query.is_serialized() && state.has_queued.load(Ordering::Relaxed) =>
+                {
+                    gst::PadProbeReturn::Drop
+                }
+                Some(gst::PadProbeData::Buffer(_)) => {
+                    state.has_queued.store(true, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                }
+                _ => gst::PadProbeReturn::Ok,
+            },
+        );
+    }
+
+    /// Ends the stream behind it, so that the file is finished without the frames it still has.
+    pub(crate) fn skip(&self) {
+        if let Some(pad) = self.element().and_then(|element| element.static_pad("src")) {
+            std::thread::spawn(move || pad.push_event(gst::event::Eos::new()));
+        }
+    }
+}
+
+pub(crate) fn is_hardware_encoder(object: &gst::Object) -> bool {
+    object
+        .downcast_ref::<gst::Element>()
+        .and_then(|element| element.factory())
+        .is_some_and(|factory| factory.name() == NAME)
+}
+
+/// The queue in encodebin before the encoder, a few elements up behind the converters.
+fn queue_before(encoder: &gst::Element) -> Option<gst::Element> {
+    let mut element = encoder.clone();
+    for _ in 0..20 {
+        element = element.static_pad("sink")?.peer()?.parent_element()?;
+        if element.factory().is_some_and(|f| f.name() == "queue") {
+            return Some(element);
+        }
+    }
+    None
 }
 
 /// Whether there is an encoder and its device can be opened.
@@ -117,26 +301,16 @@ pub(crate) fn frame_caps() -> gst::Caps {
 ///
 /// In a thread of its own: if the encoder doesn't let go, only that thread hangs.
 pub(crate) async fn test() -> bool {
-    let (sender, receiver) = futures_channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let result = encode_test_frames();
-        // Nobody listens after the timeout
-        let _ = sender.send(result);
-    });
-    match glib::future_with_timeout(TIMEOUT, receiver).await {
-        Ok(Ok(Ok(()))) => {
+    match off_main(TIMEOUT, encode_test_frames).await {
+        Some(Ok(())) => {
             log::info!("{NAME} works");
             true
         }
-        Ok(Ok(Err(err))) => {
+        Some(Err(err)) => {
             log::warn!("{NAME} doesn't work, recording in software: {err}");
             false
         }
-        Ok(Err(_)) => {
-            log::warn!("The test of {NAME} ended early, recording in software");
-            false
-        }
-        Err(_) => {
+        None => {
             log::warn!("{NAME} hangs, recording in software");
             false
         }

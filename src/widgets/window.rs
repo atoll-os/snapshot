@@ -597,7 +597,9 @@ impl Window {
         let imp = self.imp();
 
         if matches!(self.capture_mode(), CaptureMode::Video) {
-            if imp.camera.is_recording_active() {
+            if imp.camera.is_stopping_recording() {
+                imp.camera.record_again();
+            } else if imp.camera.is_recording_active() {
                 // disable the button while the video is ending
                 //
                 // TODO This is prone to errors, create start/stop_decoding functions
