@@ -74,11 +74,16 @@ pub(crate) fn software_h264(economical: bool) -> &'static str {
 }
 
 /// The profile of an H.264 stream from the chip's encoder, for frames of `size`.
-pub(crate) fn v4l2_profile(
-    properties: ElementProperties,
-    size: (i32, i32),
-) -> gst_pbutils::EncodingVideoProfile {
+pub(crate) fn v4l2_profile(size: (i32, i32)) -> gst_pbutils::EncodingVideoProfile {
     use gst_pbutils::encoding_profile::EncodingProfileBuilder;
+
+    let properties = ElementProperties::builder_map()
+        .item(
+            ElementPropertiesMapItem::builder(hardware_encoder::NAME)
+                .field("extra-controls", hardware_encoder::controls(size))
+                .build(),
+        )
+        .build();
 
     gst_pbutils::EncodingVideoProfile::builder(&hardware_encoder::stream_caps(size))
         // Only this encoder, see software_h264()
@@ -150,11 +155,6 @@ pub(crate) fn video_properties(bitrate: u32, economical: bool) -> ElementPropert
         .item(
             ElementPropertiesMapItem::builder("vulkanh264enc")
                 .field("bitrate", bitrate)
-                .build(),
-        )
-        .item(
-            ElementPropertiesMapItem::builder("v4l2h264enc")
-                .field("extra-controls", hardware_encoder::controls(bitrate))
                 .build(),
         )
         .item(
@@ -358,7 +358,10 @@ mod tests {
             fake::encoded()
         };
 
-        assert!(frames(v4l2_profile(video_properties(6075, true), (1920, 1080))) > 20);
+        assert!(frames(v4l2_profile((1920, 1080))) > 20);
+        let controls = fake::last_controls().expect("no settings");
+        assert_eq!(controls.get("video_bitrate"), Ok(16_000_000));
+        assert_eq!(controls.n_fields(), 1);
         // What the fake is for: neither the variable rate nor a level that is too low passes
         let old = h264_profile(video_properties(6075, true), Some(hardware_encoder::NAME));
         assert_eq!(frames(old), 0);

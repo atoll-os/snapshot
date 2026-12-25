@@ -31,13 +31,6 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(3);
 /// (Venus) never gives a frame.
 const RATE: gst::Fraction = gst::Fraction::new_raw(30, 1);
 
-/// The lowest quantizer, 0 to 51: a higher one makes a worse picture and a smaller file.
-///
-/// It is what keeps the size of a recording down, as Venus doesn't keep to the bitrate. Asked for
-/// 16 Mbit/s in 1080p it gave 127, with a minimum of 22 it gave 24.5, and with 26 7.7. To be looked at
-/// again when the kernel driver is fixed.
-const MINIMUM_QP: i32 = 26;
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trust {
     #[default]
@@ -78,11 +71,23 @@ fn can_open(device: &str) -> bool {
         .is_ok_and(|info| info.boolean(read) && info.boolean(write))
 }
 
-/// The encoder's settings for a bitrate in kbit/s.
-pub(crate) fn controls(bitrate: u32) -> gst::Structure {
+/// The bitrate in bit/s for frames of a size, 30 per second: 16 Mbit/s for 1080p and 8 for 720p.
+///
+/// 2.25 times the pixels get twice the bits, as small frames need more for each pixel. This is about
+/// twice what x264enc gets on a phone (9.1 and 4.1 Mbit/s), as an encoder in hardware tries less to
+/// save bits. It is also below the 20 Mbit/s that level 4 allows in every profile.
+///
+/// Venus only keeps to it with atoll-os/linux-fajita#32. Without, it gave 127 Mbit/s for 16.
+fn bitrate((width, height): (i32, i32)) -> i32 {
+    let size = f64::from(width) * f64::from(height) / (1920.0 * 1080.0);
+    let mbits = 16.0 * size.powf(2_f64.ln() / 2.25_f64.ln());
+    (mbits * 10.0).round() as i32 * 100_000
+}
+
+/// The encoder's settings for frames of `size`.
+pub(crate) fn controls(size: (i32, i32)) -> gst::Structure {
     gst::Structure::builder("controls")
-        .field("video_bitrate", (bitrate * 1024) as i32)
-        .field("h264_minimum_qp_value", MINIMUM_QP)
+        .field("video_bitrate", bitrate(size))
         .build()
 }
 
@@ -158,7 +163,7 @@ fn encode_test_frames() -> Result<(), glib::Error> {
     let element = |name| pipeline.by_name(name).unwrap();
     element("frames").set_property("caps", frames);
     element("stream").set_property("caps", stream_caps(size));
-    element("encoder").set_property("extra-controls", controls(6000));
+    element("encoder").set_property("extra-controls", controls(size));
 
     let result = pipeline
         .set_state(gst::State::Playing)
@@ -213,6 +218,7 @@ pub(crate) mod fake {
     static BEHAVIOUR: Mutex<Behaviour> = Mutex::new(Behaviour::Works);
     static DEVICE: Mutex<String> = Mutex::new(String::new());
     static FACTORY: OnceLock<gst::PluginFeature> = OnceLock::new();
+    static CONTROLS: Mutex<Option<gst::Structure>> = Mutex::new(None);
     static ENCODED: AtomicU32 = AtomicU32::new(0);
 
     mod imp {
@@ -248,12 +254,15 @@ pub(crate) mod fake {
                 }
             }
 
-            fn set_property(&self, _id: usize, _value: &glib::Value, _pspec: &glib::ParamSpec) {}
+            fn set_property(&self, _id: usize, value: &glib::Value, _pspec: &glib::ParamSpec) {
+                *CONTROLS.lock().unwrap() = value.get().unwrap();
+            }
 
             fn constructed(&self) {
                 self.parent_constructed();
 
                 ENCODED.store(0, Ordering::SeqCst);
+                *CONTROLS.lock().unwrap() = None;
                 let obj = self.obj();
                 let encoder = gst::ElementFactory::make("x264enc")
                     .property_from_str("tune", "zerolatency")
@@ -376,6 +385,11 @@ pub(crate) mod fake {
         }
     }
 
+    /// The settings of the last encoder
+    pub(crate) fn last_controls() -> Option<gst::Structure> {
+        CONTROLS.lock().unwrap().clone()
+    }
+
     /// For tests that depend on which encoders there are and how they are ranked: both are the same for
     /// all tests, which run at the same time.
     pub(crate) fn lock_encoders() -> MutexGuard<'static, ()> {
@@ -462,6 +476,14 @@ mod tests {
         let registry = gst::Registry::get();
         registry.remove_feature(&registry.lookup_feature(NAME).unwrap());
         assert!(!is_accessible());
+    }
+
+    #[test]
+    fn test_bitrate() {
+        assert_eq!(bitrate((1920, 1080)), 16_000_000);
+        assert_eq!(bitrate((1080, 1920)), 16_000_000);
+        assert_eq!(bitrate((1280, 720)), 8_000_000);
+        assert_eq!(bitrate((640, 480)), 3_100_000);
     }
 
     #[test]

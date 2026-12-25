@@ -28,6 +28,14 @@ there is done by hand, not by an agent.
 What they change and why is in [docs/atoll-mobile.md](docs/atoll-mobile.md). There are no new crates; `ashpd` is built
 with its features `email` and `open_uri`.
 
+## Only together with the udev rule of atoll-phone
+
+The app uses the H.264 encoder of a phone's chip as soon as the user may open its device, and tries it at its start. On a
+kernel where Venus is not safe that can stall the storage until the phone is switched off hard. The app can't tell; the
+rule in `atoll-phone` closes the device there. So don't ship this app to a phone without that rule, and not before the
+rule covers every phone with this encoder, not only the OnePlus 6T: the OnePlus 6 and others with an SDM845 have it too.
+A kernel on which the rule leaves the device open also needs atoll-os/linux-fajita#32, or recordings get far too large.
+
 ## Tests
 
 `cargo test --workspace` covers the calculations: the turn of the screen, the crop, how far a picture moves, which ones

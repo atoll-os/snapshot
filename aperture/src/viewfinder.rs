@@ -1428,7 +1428,7 @@ impl Viewfinder {
                         .and_then(|caps| caps.structure(0))
                         .and_then(|s| Some((s.get("width").ok()?, s.get("height").ok()?)))
                         .unwrap_or((1920, 1080));
-                    recording::v4l2_profile(video_properties_map, size)
+                    recording::v4l2_profile(size)
                 } else {
                     recording::h264_profile(video_properties_map, software_encoder)
                 };

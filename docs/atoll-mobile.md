@@ -63,10 +63,13 @@ A wide window only gets the zoom button and the larger menu of a picture.
   same, so files are half as large again. The rule goes by the processor's architecture, so an ARM laptop gets it too.
 - **The encoder of the phone's chip, when it can be trusted.** `v4l2h264enc` is used on ARM if the user may open its device
   and it has encoded 15 frames in a test of its own, else `x264enc` as before. The app doesn't ask for the phone or the
-  kernel: the system closes the device where the encoder is not safe, as `atoll-phone` does on the OnePlus 6T. **A phone
+  kernel: the system closes the device where the encoder is not safe, with the udev rule of `atoll-phone`. **A phone
   whose encoder is not safe and whose system doesn't close it is at risk**, as the test opens it. The switch in the
   preferences shows what is used, and turned off it stays off. WebM is always recorded in software on a phone:
   `v4l2vp8enc` has no such test.
+- **16 Mbit/s for 1080p from that encoder, 8 for 720p.** `x264enc` gets 9.1 and 4.1. A minute of 1080p is about 120 MB
+  instead of 70. An encoder in hardware usually needs more bits for the same picture; the two are not compared yet. It
+  needs a kernel with atoll-os/linux-fajita#32: there it gave 16.8 Mbit/s for 16 and 8.2 for 8, without it 127 for 16.
 - **A recording doesn't wait for a broken encoder.** Without a frame after 2.5 s it starts again in software; the first
   seconds are lost, the recording goes on. If the encoder doesn't even let the pipeline stop, the camera shows an error
   until the app restarts, and the window stays usable.
@@ -141,5 +144,6 @@ The recording no longer gets there, so this app needs no patch of PipeWire. Anot
 13. Open the gallery, go back and record a video: is it whole? With the test camera it is empty, in 51.0 too.
 14. Time from the tap on the icon to the first picture.
 15. Only on a test kernel with a repaired encoder: is the switch on by itself, does the log say `v4l2h264enc works`? A
-    video of a minute, upright and sideways, with sound and zoom: whole, smooth, how large is the file, how warm is the
-    phone? How long does the preview take to appear, with the encoder's test at the start?
+    video of a minute, upright and sideways, with sound and zoom: whole, smooth, about 120 MB, how warm is the
+    phone? Does it look at least as good as one with the switch off? How long does the preview take to appear, with the
+    encoder's test at the start?
