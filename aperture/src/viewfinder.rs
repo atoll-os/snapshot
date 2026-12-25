@@ -1938,14 +1938,14 @@ fn retire(pipeline: Rc<Pipeline>) -> futures_channel::oneshot::Receiver<()> {
     let camera = camerabin
         .property::<Option<gst::Element>>("camera-source")
         .and_then(|source| source.property::<Option<gst::Element>>("video-source"));
+    let preview = pipeline.tee.clone();
     let close = pipeline.encoder.close();
+    log::debug!("Stopping the old pipeline");
     std::thread::spawn(move || {
-        if let Some(camera) = camera {
-            camera.set_locked_state(true);
-            if let Err(err) = camera.set_state(gst::State::Null) {
-                log::error!("Could not stop the camera: {err}");
-            }
-        }
+        release_camera(preview.upcast_ref(), camera.as_ref());
+        drop(preview);
+        drop(camera);
+        log::debug!("The camera of the old pipeline is free");
         let _ = camera_sender.send(());
 
         close();
@@ -1964,6 +1964,20 @@ fn retire(pipeline: Rc<Pipeline>) -> futures_channel::oneshot::Receiver<()> {
     });
 
     camera_receiver
+}
+
+/// Stops the camera of a pipeline whose encoder may hang, and the preview before it.
+///
+/// The preview may be waiting for the time of its next frame while the camera's thread waits for the
+/// preview. Stopping the camera first would then wait for both: its clock stops with it, so that time
+/// never comes. The camera would keep its buffers, and the next pipeline soon get no more frames.
+fn release_camera(preview: &gst::Element, camera: Option<&gst::Element>) {
+    for element in std::iter::once(preview).chain(camera) {
+        element.set_locked_state(true);
+        if let Err(err) = element.set_state(gst::State::Null) {
+            log::error!("Could not stop {}: {err}", element.name());
+        }
+    }
 }
 
 /// Removes the file of a recording without a frame, or without an end. No player opens it.
@@ -2116,6 +2130,35 @@ mod tests {
             fit(780.0, 360.0, 0.5),
             graphene::Rect::new(300.0, 0.0, 180.0, 360.0)
         );
+    }
+
+    /// The preview waits for a time that doesn't come, and the camera for room in front of it.
+    #[test]
+    fn test_release_camera() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc name=camera ! queue max-size-buffers=1 ! fakesink name=preview sync=true ts-offset=3600000000000",
+        )
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let preview = pipeline.by_name("preview").unwrap();
+        let camera = pipeline.by_name("camera").unwrap();
+        std::thread::spawn(move || {
+            release_camera(&preview, Some(&camera));
+            sender.send(()).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     #[test]
