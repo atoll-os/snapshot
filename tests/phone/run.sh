@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger"
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t" || r=1; done; exit $r
 fi
@@ -117,6 +117,13 @@ volume() {
  fi
  sleep .5; is "for the volume behind another window" "$(press 8)" "key volume"
  kill $other; sleep 1; is "in front again" "$(press 9)" "key app"
+}
+finger() {
+ # the header bar's button is painted up to y=40; a finger may be a little below
+ pictures 1; start; drive tap $GALLERY wait 900 tap 23 44 wait 1200; is "back, tapped at its edge" "$(camera)" on
+ is "no menu" "$(at 210 80)" black; drive tap 210 48 wait 600; is "the menu, tapped at its edge" "$(at 210 80)" other
+ # the preferences are a sheet; the circle of its close button is around 335,442
+ drive key 0xff1b wait 400 key2 $CONTROL 0x2c wait 700; is "the close circle of a sheet" "$(at 326 442)" other; is "it is small" "$(at 317 442)" black
 }
 "$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
 exit $FAILED

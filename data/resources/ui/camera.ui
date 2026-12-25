@@ -19,6 +19,9 @@
       <object class="AdwBreakpoint" id="dual_portrait_bp">
         <condition>max-height: 400</condition>
         <setter object="multi_layout_view" property="layout-name">dual_portrait_bp</setter>
+        <setter object="not_found_menu_button" property="menu-model">phone_menu</setter>
+        <setter object="menu_button" property="menu-model">phone_menu</setter>
+        <setter object="permission_menu_button" property="menu-model">phone_menu</setter>
         <setter object="camera_mode_toggles" property="orientation">vertical</setter>
         <setter object="camera_controls" property="orientation">vertical</setter>
         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
@@ -28,6 +31,9 @@
       <object class="AdwBreakpoint" id="dual_landscape_bp">
         <condition>max-aspect-ratio: 4/3 and max-width: 500</condition>
         <setter object="multi_layout_view" property="layout-name">dual_landscape_bp</setter>
+        <setter object="not_found_menu_button" property="menu-model">phone_menu</setter>
+        <setter object="menu_button" property="menu-model">phone_menu</setter>
+        <setter object="permission_menu_button" property="menu-model">phone_menu</setter>
         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
         <setter object="camera_controls" property="orientation">horizontal</setter>
         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
@@ -69,7 +75,7 @@
                 <child type="top">
                   <object class="AdwHeaderBar">
                     <child type="end">
-                      <object class="GtkMenuButton">
+                      <object class="GtkMenuButton" id="not_found_menu_button">
                         <property name="icon-name">open-menu-symbolic</property>
                         <property name="menu-model">primary_menu</property>
                         <property name="tooltip-text" translatable="yes">Main Menu</property>
@@ -115,7 +121,7 @@
                               </object>
                             </child>
                             <child type="primary-menu">
-                              <object class="GtkMenuButton">
+                              <object class="GtkMenuButton" id="menu_button">
                                 <property name="icon-name">open-menu-symbolic</property>
                                 <property name="menu-model">primary_menu</property>
                                 <property name="valign">center</property>
@@ -564,7 +570,7 @@
                 <child type="top">
                   <object class="AdwHeaderBar">
                     <child type="end">
-                      <object class="GtkMenuButton">
+                      <object class="GtkMenuButton" id="permission_menu_button">
                         <property name="icon-name">open-menu-symbolic</property>
                         <property name="menu-model">primary_menu</property>
                         <property name="tooltip-text" translatable="yes">Main Menu</property>
@@ -621,6 +627,19 @@
       <item>
         <attribute name="label" translatable="yes">_Keyboard Shortcuts</attribute>
         <attribute name="action">app.shortcuts</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_About Camera</attribute>
+        <attribute name="action">win.about</attribute>
+      </item>
+    </section>
+  </menu>
+  <!-- The same without the keyboard shortcuts -->
+  <menu id="phone_menu">
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Preferences</attribute>
+        <attribute name="action">win.preferences</attribute>
       </item>
       <item>
         <attribute name="label" translatable="yes">_About Camera</attribute>
