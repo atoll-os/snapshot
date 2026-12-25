@@ -11,6 +11,7 @@ use gtk::{gdk, gio, glib, graphene};
 use crate::VideoFormat;
 use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
+use crate::recording;
 use crate::zoom::ZoomFilter;
 
 /// Default bitrate
@@ -271,6 +272,7 @@ mod imp {
                 .property("location", None::<&str>)
                 .build()
                 .expect("Missing GStreamer Bad Plug-ins");
+            recording::lengthen_queue(&camerabin);
             self.camerabin.set(camerabin.clone()).unwrap();
 
             let bus = self.camerabin().bus().unwrap();
@@ -1146,66 +1148,8 @@ impl Viewfinder {
             .map_or(DEFAULT_BITRATE, |bitrate| bitrate.max(DEFAULT_BITRATE));
         log::debug!("Recording at {bitrate} kbit/s");
 
-        // Video encoder properties
-        let video_properties_map = ElementProperties::builder_map()
-            .item(
-                ElementPropertiesMapItem::builder("x264enc")
-                    .field("bitrate", bitrate)
-                    // tune "zerolatency": Suitable for live-sources like cameras. Crucial to avoid
-                    //                     draining the buffer pool.
-                    .field("tune", 4)
-                    // speed-preset "faster": Lower CPU usage compared to the default "medium" with
-                    //                        minimal reduction of quality, see
-                    //                        https://streaminglearningcenter.com/wp-content/uploads/2019/10/Choosing-an-x264-Preset_1.pdf
-                    .field("speed-preset", 4)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("openh264enc")
-                    .field("bitrate", bitrate * 1024)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vah264lpenc")
-                    .field("bitrate", bitrate)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vah264enc")
-                    .field("bitrate", bitrate)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vulkanh264enc")
-                    .field("bitrate", bitrate)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("v4l2h264enc")
-                    .field(
-                        "extra-controls",
-                        gst::Structure::builder("controls")
-                            .field("video_bitrate", (bitrate * 1024) as i32)
-                            .build(),
-                    )
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vp8enc")
-                    .field("target-bitrate", bitrate)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vavp8lpenc")
-                    .field("bitrate", bitrate)
-                    .build(),
-            )
-            .item(
-                ElementPropertiesMapItem::builder("vavp8enc")
-                    .field("bitrate", bitrate)
-                    .build(),
-            )
-            .build();
+        let economical = recording::is_economical();
+        let video_properties_map = recording::video_properties(bitrate, economical);
 
         let image_properties_map = ElementProperties::builder_map()
             .item(
@@ -1245,12 +1189,7 @@ impl Viewfinder {
                     }
                     hw_encoder_found = true;
                 }
-                if let Some(encoder) = registry.lookup_feature("openh264enc") {
-                    encoder.set_rank(gst::Rank::PRIMARY);
-                }
-                if let Some(encoder) = registry.lookup_feature("x264enc") {
-                    encoder.set_rank(gst::Rank::PRIMARY - 1);
-                }
+                recording::rank_software_h264(economical);
                 log::debug!(
                     "Setting up recording with h264/mp4 profile {} hw acceleration",
                     if self.enable_hw_encoding() && hw_encoder_found {
@@ -1265,17 +1204,7 @@ impl Viewfinder {
                     .name("MP4 audio/video")
                     .description("Standard MP4/H264/MP3");
 
-                // Without a level, v4l2h264enc picks the lowest it offers, 1, which doesn't
-                // describe frames past QCIF. Asking for a profile too fails to negotiate with
-                // openh264enc in encodebin
-                let video_profile = gst_pbutils::EncodingVideoProfile::builder(
-                    &gst::Caps::builder("video/x-h264")
-                        .field("level", "5.1")
-                        .build(),
-                )
-                .variable_framerate(true)
-                .element_properties(video_properties_map)
-                .build();
+                let video_profile = recording::h264_profile(video_properties_map);
                 container_profile = container_profile.add_profile(video_profile);
 
                 if !self.disable_audio_recording() {
