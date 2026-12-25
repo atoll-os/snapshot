@@ -145,6 +145,14 @@ toastoverlay.narrow toast {
   border: none;
 }
 
+/* libadwaita calls its own sheets "narrow" too. There a least width would make
+ * the circle as large as the button. */
+dialog.narrow headerbar windowcontrols > button.image-button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 10px;
+}
+
 /* Menus for a finger, without the shortcuts of a keyboard */
 .narrow popover.menu modelbutton {
   min-height: 44px;
