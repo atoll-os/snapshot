@@ -25,6 +25,7 @@ mod display_rotation;
 mod enums;
 mod error;
 mod pipeline_tee;
+mod recording;
 mod utils;
 mod viewfinder;
 mod zoom;
