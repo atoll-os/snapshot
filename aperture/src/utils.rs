@@ -201,14 +201,21 @@ pub fn is_hardware_encoding_supported(format: crate::VideoFormat) -> bool {
         crate::VideoFormat::H264Mp4 => {
             registry.lookup_feature("vah264lpenc").is_some()
                 || registry.lookup_feature("vah264enc").is_some()
-                || registry.lookup_feature("v4l2h264enc").is_some()
+                || crate::hardware_encoder::is_accessible()
         }
         crate::VideoFormat::Vp8Webm => {
             registry.lookup_feature("vavp8lpenc").is_some()
                 || registry.lookup_feature("vavp8enc").is_some()
-                || registry.lookup_feature("v4l2vp8enc").is_some()
         }
     }
+}
+
+/// Whether hardware encoding is the better choice as long as the user made none.
+///
+/// It is on a phone, where a software encoder keeps the whole CPU busy, if the encoder of the chip
+/// can be used.
+pub fn prefers_hardware_encoding() -> bool {
+    crate::recording::is_economical() && crate::hardware_encoder::is_accessible()
 }
 
 #[cfg(test)]

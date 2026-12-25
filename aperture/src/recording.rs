@@ -6,6 +6,8 @@
 use gst::prelude::*;
 use gst_pbutils::{ElementProperties, ElementPropertiesMapItem};
 
+use crate::hardware_encoder;
+
 /// Whether an encoder has to be light on the CPU rather than get the most out of the bitrate.
 ///
 /// On a phone the camera's image processing, the preview and the encoder share the CPU. An encoder
@@ -53,21 +55,59 @@ pub(crate) fn rank_software_h264(economical: bool) {
     }
 }
 
-/// The profile of a recording's H.264 stream.
-pub(crate) fn h264_profile(properties: ElementProperties) -> gst_pbutils::EncodingVideoProfile {
+/// The software encoder for H.264 that is ranked first, by name.
+///
+/// encodebin lists the encoders once, when camerabin starts. Ranks that change later don't count, and
+/// an encoder that had none is never used. So the encoder of the chip stays in that list, at the end,
+/// and the profile names the one to use.
+pub(crate) fn software_h264(economical: bool) -> &'static str {
+    let (first, second) = if economical {
+        ("x264enc", "openh264enc")
+    } else {
+        ("openh264enc", "x264enc")
+    };
+    if gst::ElementFactory::find(first).is_some() {
+        first
+    } else {
+        second
+    }
+}
+
+/// The profile of an H.264 stream from the chip's encoder, for frames of `size`.
+pub(crate) fn v4l2_profile(
+    properties: ElementProperties,
+    size: (i32, i32),
+) -> gst_pbutils::EncodingVideoProfile {
     use gst_pbutils::encoding_profile::EncodingProfileBuilder;
 
-    // Without a level, v4l2h264enc picks the lowest it offers, 1, which doesn't
-    // describe frames past QCIF. Asking for a profile too fails to negotiate with
-    // openh264enc in encodebin
-    gst_pbutils::EncodingVideoProfile::builder(
-        &gst::Caps::builder("video/x-h264")
-            .field("level", "5.1")
-            .build(),
-    )
-    .variable_framerate(true)
-    .element_properties(properties)
-    .build()
+    gst_pbutils::EncodingVideoProfile::builder(&hardware_encoder::stream_caps(size))
+        // Only this encoder, see software_h264()
+        .preset_name(hardware_encoder::NAME)
+        // With a videorate, that makes the constant rate
+        .variable_framerate(false)
+        .restriction(&hardware_encoder::frame_caps())
+        .element_properties(properties)
+        .build()
+}
+
+/// The profile of a recording's H.264 stream, from any encoder or only from the one given.
+pub(crate) fn h264_profile(
+    properties: ElementProperties,
+    encoder: Option<&str>,
+) -> gst_pbutils::EncodingVideoProfile {
+    use gst_pbutils::encoding_profile::EncodingProfileBuilder;
+
+    // Asking for a profile too fails to negotiate with openh264enc in encodebin
+    let caps = gst::Caps::builder("video/x-h264")
+        .field("level", "5.1")
+        .build();
+    let profile = gst_pbutils::EncodingVideoProfile::builder(&caps)
+        .variable_framerate(true)
+        .element_properties(properties);
+    match encoder {
+        Some(encoder) => profile.preset_name(encoder).build(),
+        None => profile.build(),
+    }
 }
 
 /// The properties of the video encoders, for a bitrate in kbit/s.
@@ -114,12 +154,7 @@ pub(crate) fn video_properties(bitrate: u32, economical: bool) -> ElementPropert
         )
         .item(
             ElementPropertiesMapItem::builder("v4l2h264enc")
-                .field(
-                    "extra-controls",
-                    gst::Structure::builder("controls")
-                        .field("video_bitrate", (bitrate * 1024) as i32)
-                        .build(),
-                )
+                .field("extra-controls", hardware_encoder::controls(bitrate))
                 .build(),
         )
         .item(
@@ -157,7 +192,7 @@ mod tests {
         let encodebin = gst::ElementFactory::make("encodebin")
             .property(
                 "profile",
-                h264_profile(video_properties(6075, economical))
+                h264_profile(video_properties(6075, economical), None)
                     .upcast::<gst_pbutils::EncodingProfile>(),
             )
             .build()
@@ -193,6 +228,7 @@ mod tests {
     #[test]
     fn test_software_h264() {
         gst::init().expect("Failed to initialize gst");
+        let _lock = hardware_encoder::fake::lock_encoders();
 
         let registry = gst::Registry::get();
         let missing = ["openh264enc", "x264enc"]
@@ -236,6 +272,7 @@ mod tests {
     #[test]
     fn test_queue() {
         gst::init().expect("Failed to initialize gst");
+        let _lock = hardware_encoder::fake::lock_encoders();
 
         let Ok(camerabin) = gst::ElementFactory::make("camerabin").build() else {
             eprintln!("skipped: needs camerabin");
@@ -259,7 +296,7 @@ mod tests {
             gst_pbutils::EncodingContainerProfile::builder(
                 &gst::Caps::builder("video/quicktime").build(),
             )
-            .add_profile(h264_profile(video_properties(6075, false)))
+            .add_profile(h264_profile(video_properties(6075, false), None))
             .build(),
         );
         camerabin.set_state(gst::State::Ready).unwrap();
@@ -276,5 +313,61 @@ mod tests {
             .count();
         camerabin.set_state(gst::State::Null).unwrap();
         assert!(queues > 0);
+    }
+
+    /// The frames that the chip's encoder gives for a recording of a camera with a variable rate
+    #[test]
+    fn test_v4l2_profile() {
+        use crate::hardware_encoder::fake;
+
+        gst::init().expect("Failed to initialize gst");
+        let Some(_fake) = fake::install(fake::Behaviour::Works) else {
+            return;
+        };
+        let registry = gst::Registry::get();
+        // As the viewfinder has it: in the list, after the others
+        registry
+            .lookup_feature(hardware_encoder::NAME)
+            .unwrap()
+            .set_rank(gst::Rank::MARGINAL);
+
+        let frames = |profile: gst_pbutils::EncodingVideoProfile| {
+            let pipeline = gst::parse::launch(
+                "videotestsrc num-buffers=30 ! video/x-raw,width=1920,height=1080,framerate=30/1 ! \
+                 capssetter name=camera caps=video/x-raw,framerate=0/1",
+            )
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            // The profile first: encodebin has its pads only then
+            let encodebin = gst::ElementFactory::make("encodebin")
+                .property("profile", profile.upcast::<gst_pbutils::EncodingProfile>())
+                .build()
+                .unwrap();
+            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            pipeline.add_many([&encodebin, &sink]).unwrap();
+            let camera = pipeline.by_name("camera").unwrap();
+            gst::Element::link_many([&camera, &encodebin, &sink]).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let end = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(10),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert_eq!(end.expect("no end").type_(), gst::MessageType::Eos);
+            fake::encoded()
+        };
+
+        assert!(frames(v4l2_profile(video_properties(6075, true), (1920, 1080))) > 20);
+        // What the fake is for: neither the variable rate nor a level that is too low passes
+        let old = h264_profile(video_properties(6075, true), Some(hardware_encoder::NAME));
+        assert_eq!(frames(old), 0);
+        // And a recording in software doesn't touch it, however it is ranked
+        registry
+            .lookup_feature(hardware_encoder::NAME)
+            .unwrap()
+            .set_rank(gst::Rank::PRIMARY + 100);
+        let software = h264_profile(video_properties(6075, true), Some(software_h264(true)));
+        assert_eq!(frames(software), 0);
     }
 }

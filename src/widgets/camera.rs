@@ -408,6 +408,19 @@ mod imp {
             };
             self.viewfinder.set_video_format(format);
 
+            // Until the user chose. This writes the setting, so the switch shows what is used
+            if self
+                .settings()
+                .user_value("enable-hardware-encoding")
+                .is_none()
+                && aperture::prefers_hardware_encoding()
+                && let Err(err) = self
+                    .settings()
+                    .set_boolean("enable-hardware-encoding", true)
+            {
+                log::warn!("Could not enable hardware encoding: {err}");
+            }
+
             self.settings()
                 .bind(
                     "enable-hardware-encoding",

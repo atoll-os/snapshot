@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gst::prelude::*;
@@ -11,6 +12,7 @@ use gtk::{gdk, gio, glib, graphene};
 use crate::VideoFormat;
 use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
+use crate::hardware_encoder;
 use crate::recording;
 use crate::zoom::ZoomFilter;
 
@@ -75,6 +77,17 @@ mod imp {
 
         pub is_stopping_recording: Cell<bool>,
         pub is_taking_picture: Cell<bool>,
+        /// What is known about the encoder of the chip
+        pub(crate) hardware_trust: Cell<hardware_encoder::Trust>,
+        /// Whether recordings are set up for the encoder of the chip
+        pub uses_hardware: Cell<bool>,
+        /// Whether that encoder gave a frame of the current recording
+        pub has_encoded: Arc<AtomicBool>,
+        /// The number of recordings, to tell a late timeout from one for the current recording
+        pub recordings: Cell<u32>,
+        /// Whether the pipeline is being stopped because of that encoder. It may hang: nothing else
+        /// may ask for its state until then, or the window hangs too.
+        pub is_falling_back: Cell<bool>,
         pub is_front_camera: Cell<bool>,
         /// The camera's image-orientation tag, from its mounting
         pub camera_orientation: Arc<Mutex<Option<String>>>,
@@ -137,6 +150,11 @@ mod imp {
         /// Sets the camera that the `ApertureViewfinder` will use.
         fn set_camera(&self, camera: Option<crate::Camera>) {
             let obj = self.obj();
+
+            if self.is_falling_back.get() {
+                log::error!("Could not set camera, the pipeline is stopping");
+                return;
+            }
 
             if !matches!(obj.state(), ViewfinderState::Ready | ViewfinderState::Error) {
                 log::error!("Could not set camera, the viewfinder is not ready");
@@ -238,6 +256,10 @@ mod imp {
             let obj = self.obj();
 
             if value != self.enable_hw_encoding.replace(value) {
+                // Another chance when it is switched on again
+                if self.hardware_trust.get() == hardware_encoder::Trust::Broken {
+                    self.hardware_trust.set(hardware_encoder::Trust::Untested);
+                }
                 match self.video_format.get() {
                     VideoFormat::Vp8Webm => (),
                     VideoFormat::H264Mp4 => obj.reset_pipeline(),
@@ -273,6 +295,7 @@ mod imp {
                 .build()
                 .expect("Missing GStreamer Bad Plug-ins");
             recording::lengthen_queue(&camerabin);
+            watch_hardware_encoder(&camerabin, self.has_encoded.clone());
             self.camerabin.set(camerabin.clone()).unwrap();
 
             let bus = self.camerabin().bus().unwrap();
@@ -438,7 +461,9 @@ mod imp {
             {
                 log::error!("Could not stop recording: {err}");
             }
-            if let Err(err) = self.camerabin().set_state(gst::State::Null) {
+            if !self.is_falling_back.get()
+                && let Err(err) = self.camerabin().set_state(gst::State::Null)
+            {
                 log::error!("Could not stop camerabin: {err}");
             }
             self.obj().release_accelerometer();
@@ -658,7 +683,7 @@ impl Viewfinder {
     pub fn take_picture<P: AsRef<Path>>(&self, location: P) -> Result<(), crate::CaptureError> {
         let imp = self.imp();
 
-        if !matches!(self.state(), ViewfinderState::Ready) {
+        if !matches!(self.state(), ViewfinderState::Ready) || imp.is_falling_back.get() {
             return Err(crate::CaptureError::NotReady);
         }
 
@@ -693,7 +718,7 @@ impl Viewfinder {
     pub fn start_recording<P: AsRef<Path>>(&self, location: P) -> Result<(), crate::CaptureError> {
         let imp = self.imp();
 
-        if !matches!(self.state(), ViewfinderState::Ready) {
+        if !matches!(self.state(), ViewfinderState::Ready) || imp.is_falling_back.get() {
             return Err(crate::CaptureError::NotReady);
         }
 
@@ -714,15 +739,125 @@ impl Viewfinder {
             self.notify_is_recording();
         };
 
+        self.start_video_capture(location.as_ref());
+
+        Ok(())
+    }
+
+    fn start_video_capture(&self, location: &Path) {
+        let imp = self.imp();
+
+        imp.recordings.set(imp.recordings.get().wrapping_add(1));
+        imp.has_encoded.store(false, Ordering::Relaxed);
+
         let camerabin = imp.camerabin();
         camerabin.set_property_from_str("mode", "mode-video");
-        camerabin.set_property("location", location.as_ref().display().to_string());
+        camerabin.set_property("location", location.display().to_string());
 
         self.set_tags();
 
         camerabin.emit_by_name::<()>("start-capture", &[]);
 
-        Ok(())
+        if imp.uses_hardware.get() {
+            let recording = imp.recordings.get();
+            glib::timeout_add_local_once(
+                hardware_encoder::START_TIMEOUT,
+                glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self,
+                    move || {
+                        let imp = obj.imp();
+                        if imp.recordings.get() == recording
+                            && imp.is_recording_video.borrow().is_some()
+                            && !imp.has_encoded.load(Ordering::Relaxed)
+                        {
+                            log::warn!("No frame from {}", hardware_encoder::NAME);
+                            obj.fall_back_to_software();
+                        }
+                    }
+                ),
+            );
+        }
+    }
+
+    /// Gives up the encoder of the chip, and starts the current recording again in software if it
+    /// has no frame yet.
+    fn fall_back_to_software(&self) {
+        let imp = self.imp();
+        if imp.is_falling_back.replace(true) {
+            return;
+        }
+
+        imp.hardware_trust.set(hardware_encoder::Trust::Broken);
+        let location = imp
+            .is_recording_video
+            .borrow()
+            .clone()
+            .filter(|_| !imp.has_encoded.load(Ordering::Relaxed));
+        if location.is_none() {
+            self.cancel_current_operation();
+        }
+        self.release_accelerometer();
+
+        // In a thread, as an encoder that hangs doesn't let the pipeline stop
+        let (sender, receiver) = futures_channel::oneshot::channel();
+        let camerabin = imp.camerabin().clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(camerabin.set_state(gst::State::Null).is_ok());
+        });
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let stopped = glib::future_with_timeout(hardware_encoder::TIMEOUT, receiver).await;
+                let imp = obj.imp();
+                if !matches!(stopped, Ok(Ok(true))) {
+                    // The pipeline can't be used again until the app restarts
+                    log::error!(
+                        "The pipeline doesn't stop, {} hangs",
+                        hardware_encoder::NAME
+                    );
+                    obj.cancel_current_operation();
+                    imp.set_state(ViewfinderState::Error);
+                    return;
+                }
+
+                imp.is_falling_back.set(false);
+                obj.renew_camera_source();
+                obj.setup_recording();
+                obj.resume_stream();
+
+                if let Some(location) = location {
+                    obj.restart_recording(&location).await;
+                }
+            }
+        ));
+    }
+
+    async fn restart_recording(&self, location: &Path) {
+        let imp = self.imp();
+
+        for _ in 0..100 {
+            if imp.is_stopped.get()
+                || imp.is_stopping_recording.get()
+                || imp.is_recording_video.borrow().is_none()
+            {
+                break;
+            }
+            if imp.camerabin().current_state() == gst::State::Playing {
+                log::info!("Recording again in software");
+                self.start_video_capture(location);
+                return;
+            }
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Stopped meanwhile, or the camera doesn't come back. The file has no frame.
+        if let Err(err) = std::fs::remove_file(location) {
+            log::debug!("Could not remove the empty recording: {err}");
+        }
+        self.cancel_current_operation();
     }
 
     /// Stop recording video.
@@ -746,6 +881,11 @@ impl Viewfinder {
         }
 
         imp.is_stopping_recording.set(true);
+
+        if imp.is_falling_back.get() {
+            // restart_recording() sees it
+            return Ok(());
+        }
 
         imp.camerabin().emit_by_name::<()>("stop-capture", &[]);
 
@@ -790,6 +930,10 @@ impl Viewfinder {
 
     /// Starts the stream, unless the application stopped it.
     fn resume_stream(&self) {
+        if self.imp().is_falling_back.get() {
+            log::debug!("Not starting the stream, the pipeline is stopping");
+            return;
+        }
         if self.imp().is_stopped.get() {
             log::debug!("Not starting the stream, it was stopped");
             return;
@@ -800,7 +944,7 @@ impl Viewfinder {
             #[weak(rename_to = obj)]
             self,
             async move {
-                if obj.imp().is_stopped.get() {
+                if obj.imp().is_stopped.get() || obj.imp().is_falling_back.get() {
                     return;
                 }
                 obj.change_state_inner(gst::State::Playing).await;
@@ -878,6 +1022,9 @@ impl Viewfinder {
 
     fn halt_stream(&self) {
         self.release_accelerometer();
+        if self.imp().is_falling_back.get() {
+            return;
+        }
         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
             log::error!("Could not pause camerabin: {err}");
             self.imp().set_state(ViewfinderState::Error);
@@ -1058,6 +1205,41 @@ impl Viewfinder {
             let file = gio::File::for_path(path);
             self.emit_recording_done(Some(&file));
         }
+        self.use_tested_hardware();
+    }
+
+    /// Sets recordings up for the encoder of the chip once it is known to work.
+    fn use_tested_hardware(&self) {
+        let imp = self.imp();
+        if imp.hardware_trust.get() == hardware_encoder::Trust::Works
+            && self.enable_hw_encoding()
+            && !imp.uses_hardware.get()
+            && !imp.is_falling_back.get()
+            && !imp.is_taking_picture.get()
+            && imp.is_recording_video.borrow().is_none()
+            && !has_va_encoder()
+        {
+            self.reset_pipeline();
+        }
+    }
+
+    fn test_hardware(&self) {
+        self.imp()
+            .hardware_trust
+            .set(hardware_encoder::Trust::Testing);
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let trust = if hardware_encoder::test().await {
+                    hardware_encoder::Trust::Works
+                } else {
+                    hardware_encoder::Trust::Broken
+                };
+                obj.imp().hardware_trust.set(trust);
+                obj.use_tested_hardware();
+            }
+        ));
     }
 
     fn on_pipeline_error(&self, err: &gst::message::Error) {
@@ -1067,6 +1249,19 @@ impl Viewfinder {
             err.error(),
             err.debug()
         );
+
+        let imp = self.imp();
+        if imp.is_falling_back.get() {
+            return;
+        }
+        if imp.uses_hardware.get()
+            && imp.is_recording_video.borrow().is_some()
+            && (!imp.has_encoded.load(Ordering::Relaxed)
+                || err.src().is_some_and(is_hardware_encoder))
+        {
+            self.fall_back_to_software();
+            return;
+        }
 
         self.cancel_current_operation();
 
@@ -1148,6 +1343,12 @@ impl Viewfinder {
             .map_or(DEFAULT_BITRATE, |bitrate| bitrate.max(DEFAULT_BITRATE));
         log::debug!("Recording at {bitrate} kbit/s");
 
+        // Not used: it has no test and no way back to software, unlike the one for H.264. Before the
+        // first start, when encodebin lists its encoders, whatever the format is then
+        if let Some(encoder) = gst::Registry::get().lookup_feature("v4l2vp8enc") {
+            encoder.set_rank(gst::Rank::NONE);
+        }
+
         let economical = recording::is_economical();
         let video_properties_map = recording::video_properties(bitrate, economical);
 
@@ -1181,14 +1382,30 @@ impl Viewfinder {
                     }
                     hw_encoder_found = true;
                 }
-                if let Some(encoder) = registry.lookup_feature("v4l2h264enc") {
-                    if self.enable_hw_encoding() {
-                        encoder.set_rank(gst::Rank::PRIMARY + 1);
-                    } else {
-                        encoder.set_rank(gst::Rank::NONE);
+                let mut uses_v4l2 = false;
+                let mut software_encoder = None;
+                if let Some(encoder) = registry.lookup_feature(hardware_encoder::NAME) {
+                    use hardware_encoder::Trust;
+
+                    // The first setup starts the test, which sets up again if the encoder works
+                    let trust = self.imp().hardware_trust.get();
+                    if self.enable_hw_encoding()
+                        && trust == Trust::Untested
+                        && !has_va_encoder()
+                        && hardware_encoder::is_accessible()
+                    {
+                        self.test_hardware();
                     }
-                    hw_encoder_found = true;
+                    uses_v4l2 =
+                        self.enable_hw_encoding() && trust == Trust::Works && !has_va_encoder();
+                    hw_encoder_found |= uses_v4l2;
+                    // In encodebin's list, but only used when the profile names it
+                    encoder.set_rank(gst::Rank::MARGINAL);
+                    if !has_va_encoder() {
+                        software_encoder = Some(recording::software_h264(economical));
+                    }
                 }
+                self.imp().uses_hardware.set(uses_v4l2);
                 recording::rank_software_h264(economical);
                 log::debug!(
                     "Setting up recording with h264/mp4 profile {} hw acceleration",
@@ -1204,7 +1421,17 @@ impl Viewfinder {
                     .name("MP4 audio/video")
                     .description("Standard MP4/H264/MP3");
 
-                let video_profile = recording::h264_profile(video_properties_map);
+                let video_profile = if uses_v4l2 {
+                    let caps = self.camera().map(|camera| camera.best_caps());
+                    let size = caps
+                        .as_ref()
+                        .and_then(|caps| caps.structure(0))
+                        .and_then(|s| Some((s.get("width").ok()?, s.get("height").ok()?)))
+                        .unwrap_or((1920, 1080));
+                    recording::v4l2_profile(video_properties_map, size)
+                } else {
+                    recording::h264_profile(video_properties_map, software_encoder)
+                };
                 container_profile = container_profile.add_profile(video_profile);
 
                 if !self.disable_audio_recording() {
@@ -1229,14 +1456,6 @@ impl Viewfinder {
                     hw_encoder_found = true;
                 }
                 if let Some(encoder) = registry.lookup_feature("vavp8enc") {
-                    if self.enable_hw_encoding() {
-                        encoder.set_rank(gst::Rank::PRIMARY + 1);
-                    } else {
-                        encoder.set_rank(gst::Rank::NONE);
-                    }
-                    hw_encoder_found = true;
-                }
-                if let Some(encoder) = registry.lookup_feature("v4l2vp8enc") {
                     if self.enable_hw_encoding() {
                         encoder.set_rank(gst::Rank::PRIMARY + 1);
                     } else {
@@ -1376,12 +1595,28 @@ impl Viewfinder {
 
         bin.add_pad(&ghost_pad)?;
 
-        let wrappercamerabinsrc = gst::ElementFactory::make("wrappercamerabinsrc")
-            .property("video-source", &bin)
-            .build()
-            .expect("Missing GStreamer Bad Plug-ins");
+        Ok(wrap_camera(bin.upcast_ref()))
+    }
 
-        Ok(wrappercamerabinsrc)
+    /// Puts the camera into a new source. The pipeline has to be stopped.
+    ///
+    /// A source that was stopped in the middle of a recording believes that it still records, and
+    /// refuses the next one.
+    fn renew_camera_source(&self) {
+        let camerabin = self.imp().camerabin();
+        let Some(old) = camerabin.property::<Option<gst::Element>>("camera-source") else {
+            return;
+        };
+        let Some(camera) = old.property::<Option<gst::Element>>("video-source") else {
+            return;
+        };
+        if let Some(parent) = camera.parent().and_downcast::<gst::Bin>()
+            && let Err(err) = parent.remove(&camera)
+        {
+            log::error!("Could not take the camera out of its source: {err}");
+            return;
+        }
+        camerabin.set_property("camera-source", wrap_camera(&camera));
     }
 
     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
@@ -1424,6 +1659,46 @@ impl Viewfinder {
             self.setup_recording();
         }
     }
+}
+
+fn wrap_camera(camera: &gst::Element) -> gst::Element {
+    gst::ElementFactory::make("wrappercamerabinsrc")
+        .property("video-source", camera)
+        .build()
+        .expect("Missing GStreamer Bad Plug-ins")
+}
+
+/// Whether there is an encoder of a computer's graphics, which goes before the one of a phone's chip.
+fn has_va_encoder() -> bool {
+    let registry = gst::Registry::get();
+    ["vah264lpenc", "vah264enc"]
+        .iter()
+        .any(|name| registry.lookup_feature(name).is_some())
+}
+
+fn is_hardware_encoder(object: &gst::Object) -> bool {
+    object
+        .downcast_ref::<gst::Element>()
+        .and_then(|element| element.factory())
+        .is_some_and(|factory| factory.name() == hardware_encoder::NAME)
+}
+
+/// Sets `has_encoded` with every frame that the encoder of the chip gives in `camerabin`.
+fn watch_hardware_encoder(camerabin: &gst::Element, has_encoded: Arc<AtomicBool>) {
+    camerabin.connect("deep-element-added", false, move |args| {
+        let element = args[2].get::<gst::Element>().unwrap();
+        if is_hardware_encoder(element.upcast_ref()) {
+            let has_encoded = has_encoded.clone();
+            element
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    has_encoded.store(true, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+        }
+        None
+    });
 }
 
 /// The centred rectangle of the given aspect ratio that fits into an area.
