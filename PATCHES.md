@@ -19,6 +19,7 @@ there is done by hand, not by an agent.
 | camera: Swipe between the modes | Atoll | carried |
 | window: Take pictures with the volume keys | Atoll | carried, needs shell-atoll or VibeOS's shell |
 | window: Buttons and menus for a finger | Atoll | carried, until Priel has it (atoll-os/priel#50) |
+| aperture: Record with a lighter encoder on ARM | Atoll | carried |
 | Update German translation | Atoll | carried |
 | tests: Use the app with fingers | Atoll | stays here |
 | docs: Describe Atoll's changes | Atoll | stays here |
@@ -38,6 +39,9 @@ and mocks of the lock screen, the sensor, the screen, the volume keys and the po
 
 The tests draw with Cairo (`GSK_RENDERER=cairo`): with software GL in a container both the unchanged and this app crash
 when they take a picture.
+
+`tests/phone/record-bench.py` measures on the phone itself where a recording loses frames. `cargo test` checks the choice
+of the encoder only with `x264enc`, `openh264enc` and `camerabin` installed, and says so if it skips it.
 
 ## Upstream, to file by hand
 

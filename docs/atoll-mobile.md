@@ -58,6 +58,9 @@ A wide window only gets the zoom button and the larger menu of a picture.
   without that method, such as GNOME's own, changes the volume as before.
 - **No share dialog.** GNOME has none. Email and "Open With" are what the portals offer.
 - **A recording goes on behind the lock screen**, as before; the camera stops when it ends.
+- **Recordings are lighter on the CPU on ARM.** `openh264enc` takes longer than a frame lasts on a phone that also
+  processes the camera's picture. `x264enc` as "ultrafast" is faster, but needs 1.5 times the bitrate to look about the
+  same, so files are half as large again. The rule goes by the processor's architecture, so an ARM laptop gets it too.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
@@ -83,7 +86,9 @@ A wide window only gets the zoom button and the larger menu of a picture.
    Files and on a computer, is the preview upright, is the front camera not upside down?
 2. Twenty photos in a row: does the app stay open? (In the container GL crashes, see `PATCHES.md`.)
 3. Zoom to 4x: is the preview smooth, does the photo show what the preview did? Does a video at 2x keep its frame rate?
-4. Hardware encoding on: does a video play in Files and on a computer, with zoom as well?
+4. Record ten seconds of something that moves: does it run smoothly? `tests/phone/record-bench.py` says where frames get
+   lost. **Leave hardware encoding off**: on kernels without atoll-os/linux-fajita#26 it can stall the storage until the
+   phone is switched off hard.
 5. Lock the phone with the viewfinder open, then unlock: does the preview come back, and how fast? While it is locked,
    `pw-top` shows no camera and the phone stays cool.
 6. The same with the overview, another app in front, and the gallery open.
