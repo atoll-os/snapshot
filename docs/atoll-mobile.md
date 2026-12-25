@@ -61,6 +61,15 @@ A wide window only gets the zoom button and the larger menu of a picture.
 - **Recordings are lighter on the CPU on ARM.** `openh264enc` takes longer than a frame lasts on a phone that also
   processes the camera's picture. `x264enc` as "ultrafast" is faster, but needs 1.5 times the bitrate to look about the
   same, so files are half as large again. The rule goes by the processor's architecture, so an ARM laptop gets it too.
+- **The encoder of the phone's chip, when it can be trusted.** `v4l2h264enc` is used on ARM if the user may open its device
+  and it has encoded 15 frames in a test of its own, else `x264enc` as before. The app doesn't ask for the phone or the
+  kernel: the system closes the device where the encoder is not safe, as `atoll-phone` does on the OnePlus 6T. **A phone
+  whose encoder is not safe and whose system doesn't close it is at risk**, as the test opens it. The switch in the
+  preferences shows what is used, and turned off it stays off. WebM is always recorded in software on a phone:
+  `v4l2vp8enc` has no such test.
+- **A recording doesn't wait for a broken encoder.** Without a frame after 2.5 s it starts again in software; the first
+  seconds are lost, the recording goes on. If the encoder doesn't even let the pipeline stop, the camera shows an error
+  until the app restarts, and the window stays usable.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
@@ -115,8 +124,9 @@ The recording no longer gets there, so this app needs no patch of PipeWire. Anot
 2. Twenty photos in a row: does the app stay open? (In the container GL crashes, see `PATCHES.md`.)
 3. Zoom to 4x: is the preview smooth, does the photo show what the preview did? Does a video at 2x keep its frame rate?
 4. Record ten seconds of something that moves: does it run smoothly? `tests/phone/record-bench.py` says where frames get
-   lost. **Leave hardware encoding off**: on kernels without atoll-os/linux-fajita#26 it can stall the storage until the
-   phone is switched off hard.
+   lost. **On a normal kernel the chip's encoder has to stay closed**: `ls -l /dev/video*` has a line without any
+   permissions, and the preferences have no switch for it. Without atoll-os/linux-fajita#26 it can stall the storage
+   until the phone is switched off hard.
 5. Lock the phone with the viewfinder open, then unlock: does the preview come back, and how fast? While it is locked,
    `pw-top` shows no camera and the phone stays cool.
 6. The same with the overview, another app in front, and the gallery open.
@@ -130,3 +140,6 @@ The recording no longer gets there, so this app needs no patch of PipeWire. Anot
     After unlocking the phone with the viewfinder open they are the shutter again.
 13. Open the gallery, go back and record a video: is it whole? With the test camera it is empty, in 51.0 too.
 14. Time from the tap on the icon to the first picture.
+15. Only on a test kernel with a repaired encoder: is the switch on by itself, does the log say `v4l2h264enc works`? A
+    video of a minute, upright and sideways, with sound and zoom: whole, smooth, how large is the file, how warm is the
+    phone? How long does the preview take to appear, with the encoder's test at the start?

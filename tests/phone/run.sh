@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger hardware silent fails hangs closed"
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t" || r=1; done; exit $r
 fi
@@ -124,6 +124,33 @@ finger() {
  is "no menu" "$(at 210 80)" black; drive tap 210 48 wait 600; is "the menu, tapped at its edge" "$(at 210 80)" other
  # the preferences are a sheet; the circle of its close button is around 335,442
  drive key 0xff1b wait 400 key2 $CONTROL 0x2c wait 700; is "the close circle of a sheet" "$(at 326 442)" other; is "it is small" "$(at 317 442)" black
+}
+# encoder BEHAVIOUR SECONDS: a recording with a made-up encoder of the phone's chip, see plugins/python
+encoder() {
+ export FAKE_ENCODER=$1 GST_PLUGIN_PATH=$HERE/plugins; gsettings set $S enable-hardware-encoding true
+ gst-inspect-1.0 v4l2h264enc >/dev/null 2>&1 || { echo "FAIL no made-up encoder: gstreamer1.0-python3-plugin-loader?"; exit 1; }
+ start; unset GST_PLUGIN_PATH; drive key 0x72 wait 500 tap $SHUTTER wait "$2"000
+}
+# recorded: the encoder of the finished video. The made-up one leaves "subme=7" in it
+recorded() {
+ local i f="$HOME"/Videos/Camera/*; drive tap $SHUTTER wait 300
+ for i in $(seq 100); do [ "$(size $f)" = 1280x720 ] && break; sleep .1; done
+ [ "$(size $f)" = 1280x720 ] || { echo "no whole video, $(stat -c %s $f 2>&1) bytes"; return; }
+ grep -aq "subme=7" $f && echo hardware || echo software
+}
+window() { drive key2 $CONTROL 0x2c wait 700; is "the window answers" "$(at 326 442)" other; }
+hardware() { encoder works 3; is "recorded with" "$(recorded)" hardware; window; }
+silent() { encoder silent 7; is "no frame, recorded again with" "$(recorded)" software; window; }
+fails() {
+ encoder fails 4; is "an error, recorded again with" "$(recorded)" software
+ rm "$HOME"/Videos/Camera/*; drive tap $SHUTTER wait 3000; is "the next one with" "$(recorded)" software; window
+}
+hangs() {
+ encoder hangs 7; is "the pipeline is given up" "$(grep -c "doesn't stop" "$LOG")" 1; window
+}
+closed() {
+ export FAKE_DEVICE=/dev/a-closed-node; encoder works 3; is "recorded with" "$(recorded)" software
+ is "not tried" "$(grep -c "v4l2h264enc works" "$LOG")" 0; window
 }
 "$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
 exit $FAILED

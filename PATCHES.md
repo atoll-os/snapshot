@@ -20,6 +20,7 @@ there is done by hand, not by an agent.
 | window: Take pictures with the volume keys | Atoll | carried, needs shell-atoll or VibeOS's shell |
 | window: Buttons and menus for a finger | Atoll | carried, until Priel has it (atoll-os/priel#50) |
 | aperture: Record with a lighter encoder on ARM | Atoll | carried |
+| aperture: Use the encoder of the phone's chip | Atoll | carried |
 | Update German translation | Atoll | carried |
 | tests: Use the app with fingers | Atoll | stays here |
 | docs: Describe Atoll's changes | Atoll | stays here |
@@ -34,7 +35,8 @@ stay in memory, the order of the modes.
 
 `tests/phone/run.sh` uses the installed app with virtual fingers at 360x780, with two cameras in a PipeWire of its own
 and mocks of the lock screen, the sensor, the screen, the volume keys and the portals. It needs `mutter`, `gjs`,
-`gir1.2-gtk-4.0`, `pipewire`, `wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer plugins.
+`gir1.2-gtk-4.0`, `gstreamer1.0-python3-plugin-loader`, `gstreamer1.0-plugins-ugly`, `pipewire`, `wireplumber`,
+`ffmpeg`, `python3-gi` and the GStreamer plugins.
 `APP=/usr/bin/snapshot tests/phone/run.sh` runs the same with Debian's app, which has to fail.
 
 The tests draw with Cairo (`GSK_RENDERER=cairo`): with software GL in a container both the unchanged and this app crash
