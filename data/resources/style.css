@@ -117,3 +117,58 @@ camera .zoombutton {
 toastoverlay.narrow toast {
   margin-bottom: 96px;
 }
+
+/* A phone's header bar: 44 px to touch, 34 px to see. The border is a part of
+ * the button, but not painted. The same in all of Atoll's apps
+ * (https://github.com/atoll-os/priel/issues/50). */
+.narrow headerbar button {
+  min-height: 34px;
+  padding-top: 0;
+  padding-bottom: 0;
+  border: 5px solid transparent;
+  border-radius: 14px;
+  background-clip: padding-box;
+  margin: -5px -3px;
+  outline-offset: -7px;
+}
+
+.narrow headerbar button.image-button,
+.narrow headerbar menubutton > button {
+  min-width: 34px;
+  padding: 0;
+}
+
+.narrow headerbar windowcontrols > button.image-button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+}
+
+/* Menus for a finger, without the shortcuts of a keyboard */
+.narrow popover.menu modelbutton {
+  min-height: 44px;
+}
+
+.narrow popover.menu modelbutton accelerator {
+  font-size: 0;
+  margin: 0;
+}
+
+/* The same for the buttons on top of the viewfinder */
+.narrow camera .controlsframe menubutton.circular > button {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 5px solid transparent;
+  background-clip: padding-box;
+  margin: -5px -3px;
+  outline-offset: -7px;
+}
+
+.narrow camera .controlsframe windowcontrols > button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  margin: -5px -3px;
+}

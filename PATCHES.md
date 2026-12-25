@@ -18,6 +18,7 @@ there is done by hand, not by an agent.
 | window: Run the camera only while it is visible | Atoll | carried, fixes two bugs of upstream's |
 | camera: Swipe between the modes | Atoll | carried |
 | window: Take pictures with the volume keys | Atoll | carried, needs shell-atoll or VibeOS's shell |
+| window: Buttons and menus for a finger | Atoll | carried, until Priel has it (atoll-os/priel#50) |
 | Update German translation | Atoll | carried |
 | tests: Use the app with fingers | Atoll | stays here |
 | docs: Describe Atoll's changes | Atoll | stays here |
