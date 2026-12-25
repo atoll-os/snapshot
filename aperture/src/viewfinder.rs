@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gst::prelude::*;
@@ -11,6 +14,7 @@ use gtk::{gdk, gio, glib, graphene};
 use crate::VideoFormat;
 use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
+use crate::hardware_encoder;
 use crate::recording;
 use crate::zoom::ZoomFilter;
 
@@ -22,6 +26,26 @@ use crate::zoom::ZoomFilter;
 const DEFAULT_BITRATE: u32 = 2048;
 const PROVIDER_TIMEOUT: u64 = 2;
 const MAXIMUM_ZOOM: f64 = 4.0;
+
+/// How long a new pipeline waits for the camera of the one before.
+const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The GStreamer side of the viewfinder.
+///
+/// There is a new one when the encoder of the chip hangs: the old one can't be used or even stopped
+/// then, see [`retire`].
+#[derive(Debug)]
+pub(crate) struct Pipeline {
+    camerabin: gst::Element,
+    tee: crate::PipelineTee,
+    zoom_filters: [ZoomFilter; 2],
+    camera_element: OnceCell<gst::Element>,
+    capsfilter: OnceCell<gst::Element>,
+    encoder: hardware_encoder::Encoder,
+    /// Whether the current recording got a frame from the camera
+    has_frame: Arc<AtomicBool>,
+    bus_watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+}
 
 #[derive(Debug)]
 enum StateChangeState {
@@ -61,20 +85,28 @@ mod imp {
         zoom: Cell<f64>,
         /// Whether the application stopped the stream
         pub is_stopped: Cell<bool>,
-        zoom_filters: OnceCell<[ZoomFilter; 2]>,
 
         pub qrcode_branch: RefCell<Option<gst::Element>>,
         pub devices: OnceCell<crate::DeviceProvider>,
         pub camera_src: RefCell<Option<gst::Element>>,
-        pub camerabin: OnceCell<gst::Element>,
-        pub camera_element: OnceCell<gst::Element>,
-        pub capsfilter: OnceCell<gst::Element>,
-        pub sink_paintable: OnceCell<gst::Element>,
-        pub tee: OnceCell<crate::PipelineTee>,
-        pub bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+        pub(crate) pipeline: RefCell<Option<Rc<Pipeline>>>,
 
         pub is_stopping_recording: Cell<bool>,
         pub is_taking_picture: Cell<bool>,
+        /// What is known about the encoder of the chip
+        pub(crate) hardware_trust: Cell<hardware_encoder::Trust>,
+        /// Whether recordings are set up for the encoder of the chip
+        pub uses_hardware: Cell<bool>,
+        /// Whether that encoder is being closed after a recording
+        pub is_closing_encoder: Cell<bool>,
+        /// Whether to stop the pipeline when the encoder is closed
+        pub stops_when_closed: Cell<bool>,
+        /// Whether camerabin was told to start the current recording
+        pub is_capturing: Cell<bool>,
+        /// The number of recordings, to tell a late timeout from one for the current recording
+        pub recordings: Cell<u32>,
+        /// The camera to use when the recording has ended
+        pub next_camera: RefCell<Option<Option<crate::Camera>>>,
         pub is_front_camera: Cell<bool>,
         /// The camera's image-orientation tag, from its mounting
         pub camera_orientation: Arc<Mutex<Option<String>>>,
@@ -93,8 +125,18 @@ mod imp {
     }
 
     impl Viewfinder {
-        pub fn camerabin(&self) -> &gst::Element {
-            self.camerabin.get().unwrap()
+        pub(crate) fn pipeline(&self) -> Rc<Pipeline> {
+            self.pipeline.borrow().clone().unwrap()
+        }
+
+        pub fn camerabin(&self) -> gst::Element {
+            self.pipeline().camerabin.clone()
+        }
+
+        /// Whether the encoder of the chip is in use. The pipeline may not stop then.
+        pub(crate) fn is_encoder_busy(&self) -> bool {
+            self.uses_hardware.get()
+                && (self.is_recording_video.borrow().is_some() || self.is_closing_encoder.get())
         }
 
         pub(crate) fn set_state(&self, state: ViewfinderState) {
@@ -116,27 +158,36 @@ mod imp {
                 return;
             }
 
-            let tee = self.tee.get().unwrap();
             if value {
-                match create_qrcode_bin() {
-                    Ok(qrcode_branch) => {
-                        tee.add_branch(&qrcode_branch);
-                        self.qrcode_branch.replace(Some(qrcode_branch));
-                    }
-                    Err(err) => {
-                        log::error!("Could not create qrcode element: {err}");
-                    }
-                }
+                self.add_qrcode_branch();
             } else if let Some(qrcode_branch) = self.qrcode_branch.take() {
-                tee.remove_branch(&qrcode_branch);
+                self.pipeline().tee.remove_branch(&qrcode_branch);
             }
 
             self.obj().notify_detect_codes();
         }
 
+        pub(crate) fn add_qrcode_branch(&self) {
+            match create_qrcode_bin() {
+                Ok(qrcode_branch) => {
+                    self.pipeline().tee.add_branch(&qrcode_branch);
+                    self.qrcode_branch.replace(Some(qrcode_branch));
+                }
+                Err(err) => {
+                    log::error!("Could not create qrcode element: {err}");
+                }
+            }
+        }
+
         /// Sets the camera that the `ApertureViewfinder` will use.
         fn set_camera(&self, camera: Option<crate::Camera>) {
             let obj = self.obj();
+
+            if self.is_stopping_recording.get() {
+                log::debug!("Setting the camera when the recording has ended");
+                self.next_camera.replace(Some(camera));
+                return;
+            }
 
             if !matches!(obj.state(), ViewfinderState::Ready | ViewfinderState::Error) {
                 log::error!("Could not set camera, the viewfinder is not ready");
@@ -227,7 +278,7 @@ mod imp {
             }
 
             self.zoom.set(zoom);
-            for filter in self.zoom_filters.get().into_iter().flatten() {
+            for filter in &self.pipeline().zoom_filters {
                 filter.set_zoom(zoom);
             }
             self.obj().queue_draw();
@@ -238,6 +289,10 @@ mod imp {
             let obj = self.obj();
 
             if value != self.enable_hw_encoding.replace(value) {
+                // Another chance when it is switched on again
+                if self.hardware_trust.get() == hardware_encoder::Trust::Broken {
+                    self.hardware_trust.set(hardware_encoder::Trust::Untested);
+                }
                 match self.video_format.get() {
                     VideoFormat::Vp8Webm => (),
                     VideoFormat::H264Mp4 => obj.reset_pipeline(),
@@ -268,115 +323,16 @@ mod imp {
 
             let obj = self.obj();
 
-            let camerabin = gst::ElementFactory::make("camerabin")
-                .property("location", None::<&str>)
-                .build()
-                .expect("Missing GStreamer Bad Plug-ins");
-            recording::lengthen_queue(&camerabin);
-            self.camerabin.set(camerabin.clone()).unwrap();
-
-            let bus = self.camerabin().bus().unwrap();
-            let watch = bus
-                .add_watch_local(glib::clone!(
-                    #[weak]
-                    obj,
-                    #[upgrade_or]
-                    glib::ControlFlow::Break,
-                    move |_, msg| {
-                        obj.on_bus_message(msg);
-                        glib::ControlFlow::Continue
-                    }
-                ))
-                .unwrap();
-            self.bus_watch.set(watch).unwrap();
-
-            let tee = crate::PipelineTee::new();
-
-            let paintablesink = gst::ElementFactory::make("gtk4paintablesink")
-                .build()
-                .expect("Missing gst-plugin-gtk4");
-
-            let paintable = paintablesink.property::<gdk::Paintable>("paintable");
-
-            let is_yuv_natively_supported = {
-                let yuv_caps =
-                    gst_video::video_make_raw_caps(&[gst_video::VideoFormat::Yuy2]).build();
-                !paintablesink
-                    .pad_template("sink")
-                    .unwrap()
-                    .caps()
-                    .intersect(&yuv_caps)
-                    .is_empty()
-            };
-            let sink = if is_yuv_natively_supported {
-                let bin = gst::Bin::default();
-
-                bin.add(&paintablesink).unwrap();
-                bin.add_pad(
-                    &gst::GhostPad::with_target(&paintablesink.static_pad("sink").unwrap())
-                        .unwrap(),
-                )
-                .unwrap();
-
-                bin.upcast()
-            } else {
-                let is_gl_supported = paintable
-                    .property::<Option<gdk::GLContext>>("gl-context")
-                    .is_some();
-                if is_gl_supported {
-                    gst::ElementFactory::make("glsinkbin")
-                        .property("sink", &paintablesink)
-                        .build()
-                        .expect("Missing GStreamer Base Plug-ins")
-                } else {
-                    let bin = gst::Bin::default();
-                    let convert = gst::ElementFactory::make("videoconvert")
-                        .build()
-                        .expect("Missing GStreamer Base Plug-ins");
-
-                    bin.add(&convert).unwrap();
-                    bin.add(&paintablesink).unwrap();
-                    convert.link(&paintablesink).unwrap();
-
-                    bin.add_pad(
-                        &gst::GhostPad::with_target(&convert.static_pad("sink").unwrap()).unwrap(),
-                    )
-                    .unwrap();
-
-                    bin.upcast()
-                }
-            };
-
-            tee.add_branch(&sink);
-            camerabin.set_property("viewfinder-sink", &tee);
-
-            let video_filter = ZoomFilter::scaling().expect("Missing GStreamer Plug-ins");
-            camerabin.set_property("video-filter", video_filter.element());
-
-            let caps_video = gst_video::video_make_raw_caps(&[
-                gst_video::VideoFormat::I420,
-                gst_video::VideoFormat::Nv12,
-            ])
-            .build();
-            camerabin.set_property("video-capture-caps", caps_video);
-
-            let image_filter = ZoomFilter::cropping().expect("Missing GStreamer Plug-ins");
-            camerabin.set_property("image-filter", image_filter.element());
-            self.zoom_filters.set([video_filter, image_filter]).unwrap();
-
-            self.sink_paintable.set(paintablesink).unwrap();
-
             self.picture
                 .set_accessible_role(gtk::AccessibleRole::Presentation);
             self.picture.set_hexpand(true);
             self.picture.set_vexpand(true);
-            self.picture.set_paintable(Some(&paintable));
 
             self.offload.set_child(Some(&self.picture));
             self.offload.set_parent(&*obj);
             self.offload.set_black_background(true);
 
-            self.tee.set(tee).unwrap();
+            obj.create_pipeline();
 
             let devices = crate::DeviceProvider::instance();
 
@@ -438,7 +394,9 @@ mod imp {
             {
                 log::error!("Could not stop recording: {err}");
             }
-            if let Err(err) = self.camerabin().set_state(gst::State::Null) {
+            if self.is_encoder_busy() {
+                drop(retire(self.pipeline()));
+            } else if let Err(err) = self.camerabin().set_state(gst::State::Null) {
                 log::error!("Could not stop camerabin: {err}");
             }
             self.obj().release_accelerometer();
@@ -714,15 +672,213 @@ impl Viewfinder {
             self.notify_is_recording();
         };
 
-        let camerabin = imp.camerabin();
+        self.start_video_capture(location.as_ref());
+
+        Ok(())
+    }
+
+    fn start_video_capture(&self, location: &Path) {
+        let imp = self.imp();
+
+        imp.recordings.set(imp.recordings.get().wrapping_add(1));
+
+        if imp.camerabin().current_state() != gst::State::Playing {
+            // Another camera or a new pipeline is still starting
+            let location = location.to_owned();
+            glib::spawn_future_local(glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                async move { obj.capture_when_playing(&location).await }
+            ));
+        } else if imp.uses_hardware.get() {
+            let location = location.to_owned();
+            glib::spawn_future_local(glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                async move { obj.capture_with_hardware(&location).await }
+            ));
+        } else {
+            self.capture_video(location);
+        }
+    }
+
+    fn capture_video(&self, location: &Path) {
+        let camerabin = self.imp().camerabin();
         camerabin.set_property_from_str("mode", "mode-video");
-        camerabin.set_property("location", location.as_ref().display().to_string());
+        camerabin.set_property("location", location.display().to_string());
 
         self.set_tags();
 
+        let imp = self.imp();
+        imp.pipeline().has_frame.store(false, Ordering::Relaxed);
+        imp.is_capturing.set(true);
         camerabin.emit_by_name::<()>("start-capture", &[]);
+    }
 
-        Ok(())
+    async fn capture_with_hardware(&self, location: &Path) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+        let recording = imp.recordings.get();
+        let is_current = || {
+            self.is_current(&pipeline)
+                && imp.recordings.get() == recording
+                && imp.is_recording_video.borrow().is_some()
+        };
+
+        // Waits for the end of the last recording too, if that one is still being closed
+        let is_open =
+            hardware_encoder::off_main(hardware_encoder::TIMEOUT, pipeline.encoder.open()).await;
+        if !is_current() {
+            return;
+        }
+        if is_open != Some(true) {
+            log::warn!("{} doesn't open", hardware_encoder::NAME);
+            self.give_up_hardware();
+            return;
+        }
+        if imp.is_stopping_recording.get() {
+            self.close_encoder();
+            self.discard_recording();
+            return;
+        }
+
+        self.capture_video(location);
+
+        glib::timeout_future(hardware_encoder::START_TIMEOUT).await;
+        let is_waiting = pipeline.encoder.has_input() || !imp.is_stopping_recording.get();
+        if is_current() && is_waiting && !pipeline.encoder.has_output() {
+            log::warn!("No frame from {}", hardware_encoder::NAME);
+            self.give_up_hardware();
+        }
+    }
+
+    /// Goes on without the encoder of the chip, and starts the current recording again in software
+    /// if it has no frame yet.
+    fn give_up_hardware(&self) {
+        let imp = self.imp();
+
+        imp.hardware_trust.set(hardware_encoder::Trust::Broken);
+        let has_output = imp.pipeline().encoder.has_output();
+        self.replace_pipeline();
+
+        let location = imp.is_recording_video.borrow().clone();
+        match location {
+            Some(location) if !has_output && !imp.is_stopping_recording.get() => {
+                // The old pipeline may still have the file open, so the new one gets its own
+                remove_recording(&location);
+                log::info!("Recording again in software");
+                self.start_video_capture(&location);
+            }
+            Some(_) => self.discard_recording(),
+            None => (),
+        }
+    }
+
+    async fn capture_when_playing(&self, location: &Path) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+        let recording = imp.recordings.get();
+
+        for _ in 0..100 {
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            if !self.is_current(&pipeline)
+                || imp.recordings.get() != recording
+                || imp.is_recording_video.borrow().is_none()
+            {
+                // Someone else took care of it
+                return;
+            }
+            if imp.is_stopped.get() || imp.is_stopping_recording.get() {
+                break;
+            }
+            if pipeline.camerabin.current_state() == gst::State::Playing {
+                self.start_video_capture(location);
+                return;
+            }
+        }
+
+        // Stopped meanwhile, or the camera doesn't come back
+        self.discard_recording();
+    }
+
+    /// Closes the encoder of the chip after a recording. The preview goes on meanwhile.
+    fn close_encoder(&self) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+
+        imp.is_closing_encoder.set(true);
+        let close = pipeline.encoder.close();
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let is_closed = hardware_encoder::off_main(hardware_encoder::TIMEOUT, close).await;
+                if !obj.is_current(&pipeline) {
+                    return;
+                }
+                let imp = obj.imp();
+                if is_closed != Some(true) {
+                    log::warn!("{} doesn't close", hardware_encoder::NAME);
+                    obj.give_up_hardware();
+                    return;
+                }
+                imp.is_closing_encoder.set(false);
+                if imp.stops_when_closed.take() {
+                    obj.halt_stream();
+                }
+            }
+        ));
+    }
+
+    /// Makes sure that a recording with the encoder of the chip ends.
+    async fn watch_end(&self) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+        let recording = imp.recordings.get();
+        let is_ending = || {
+            self.is_current(&pipeline)
+                && imp.recordings.get() == recording
+                && imp.is_stopping_recording.get()
+        };
+
+        if imp.hardware_trust.get() != hardware_encoder::Trust::Broken {
+            glib::timeout_future(hardware_encoder::END_TIMEOUT).await;
+            if !is_ending() {
+                return;
+            }
+        }
+        log::warn!("{} doesn't end the recording", hardware_encoder::NAME);
+        imp.hardware_trust.set(hardware_encoder::Trust::Broken);
+        if pipeline.encoder.has_output() {
+            // Save what there is. on_video_done() changes the pipeline
+            pipeline.encoder.skip();
+            glib::timeout_future(hardware_encoder::FILE_TIMEOUT).await;
+            if !is_ending() {
+                return;
+            }
+        }
+        self.give_up_hardware();
+    }
+
+    /// Ends the current recording without a file.
+    fn discard_recording(&self) {
+        let imp = self.imp();
+
+        imp.is_stopping_recording.set(false);
+        imp.is_capturing.set(false);
+        if let Some(location) = imp.is_recording_video.take() {
+            remove_recording(&location);
+            self.notify_is_recording();
+            self.emit_recording_done(None);
+        }
+        self.set_next_camera();
+    }
+
+    /// Sets the camera that was chosen while a recording was ending.
+    fn set_next_camera(&self) {
+        if let Some(camera) = self.imp().next_camera.take() {
+            self.set_camera(camera);
+        }
     }
 
     /// Stop recording video.
@@ -747,9 +903,52 @@ impl Viewfinder {
 
         imp.is_stopping_recording.set(true);
 
-        imp.camerabin().emit_by_name::<()>("stop-capture", &[]);
+        if !imp.is_capturing.get() {
+            // What is about to start it sees that
+            return Ok(());
+        }
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move { obj.end_capture().await }
+        ));
 
         Ok(())
+    }
+
+    async fn end_capture(&self) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+        let recording = imp.recordings.get();
+
+        // camerabin never ends a recording that is stopped before its first frame
+        let start = std::time::Instant::now();
+        while !pipeline.has_frame.load(Ordering::Relaxed) {
+            glib::timeout_future(std::time::Duration::from_millis(20)).await;
+            if !self.is_current(&pipeline)
+                || imp.recordings.get() != recording
+                || !imp.is_stopping_recording.get()
+            {
+                return;
+            }
+            if start.elapsed() > hardware_encoder::END_TIMEOUT {
+                log::warn!("No frame from the camera for the recording");
+                self.replace_pipeline();
+                self.discard_recording();
+                return;
+            }
+        }
+
+        pipeline.camerabin.emit_by_name::<()>("stop-capture", &[]);
+        if imp.uses_hardware.get() {
+            self.watch_end().await;
+        }
+    }
+
+    /// Whether a recording was stopped and its file is not finished yet.
+    pub fn is_stopping_recording(&self) -> bool {
+        self.imp().is_stopping_recording.get()
     }
 
     pub fn connect_picture_done<F: Fn(&Self, Option<&gio::File>) + 'static>(&self, f: F) {
@@ -795,6 +994,7 @@ impl Viewfinder {
             return;
         }
 
+        self.imp().stops_when_closed.set(false);
         self.claim_accelerometer();
         glib::spawn_future_local(glib::clone!(
             #[weak(rename_to = obj)]
@@ -872,12 +1072,26 @@ impl Viewfinder {
     /// A black frame will be shown after this methods has been called. The camera stays off until
     /// [`start_stream`](Self::start_stream), also when another one is set.
     pub fn stop_stream(&self) {
-        self.imp().is_stopped.set(true);
-        self.halt_stream();
+        let imp = self.imp();
+        imp.is_stopped.set(true);
+        if imp.is_encoder_busy() && imp.is_recording_video.borrow().is_none() {
+            self.release_accelerometer();
+            imp.stops_when_closed.set(true);
+        } else {
+            self.halt_stream();
+        }
     }
 
     fn halt_stream(&self) {
         self.release_accelerometer();
+        if self.imp().is_encoder_busy() {
+            // Not worth waiting for, it may hang
+            self.replace_pipeline();
+            if self.is_recording() {
+                self.discard_recording();
+            }
+            return;
+        }
         if let Err(err) = self.imp().camerabin().set_state(gst::State::Null) {
             log::error!("Could not pause camerabin: {err}");
             self.imp().set_state(ViewfinderState::Error);
@@ -1051,13 +1265,70 @@ impl Viewfinder {
     }
 
     fn on_video_done(&self) {
-        self.imp().is_stopping_recording.set(false);
+        let imp = self.imp();
 
-        if let Some(path) = self.imp().is_recording_video.take() {
+        if imp.uses_hardware.get() && imp.is_capturing.get() {
+            let encoder = &imp.pipeline().encoder;
+            if !encoder.has_output() {
+                if encoder.has_input() {
+                    log::warn!("No frame from {}", hardware_encoder::NAME);
+                    self.give_up_hardware();
+                } else {
+                    self.close_encoder();
+                    self.discard_recording();
+                }
+                return;
+            }
+            if imp.hardware_trust.get() == hardware_encoder::Trust::Broken {
+                self.replace_pipeline();
+            } else {
+                self.close_encoder();
+            }
+        }
+
+        imp.is_stopping_recording.set(false);
+        imp.is_capturing.set(false);
+
+        if let Some(path) = imp.is_recording_video.take() {
             self.notify_is_recording();
             let file = gio::File::for_path(path);
             self.emit_recording_done(Some(&file));
         }
+        self.set_next_camera();
+        self.use_tested_hardware();
+    }
+
+    /// Sets recordings up for the encoder of the chip once it is known to work.
+    fn use_tested_hardware(&self) {
+        let imp = self.imp();
+        if imp.hardware_trust.get() == hardware_encoder::Trust::Works
+            && self.enable_hw_encoding()
+            && !imp.uses_hardware.get()
+            && !imp.is_taking_picture.get()
+            && imp.is_recording_video.borrow().is_none()
+            && !has_va_encoder()
+        {
+            self.reset_pipeline();
+        }
+    }
+
+    fn test_hardware(&self) {
+        self.imp()
+            .hardware_trust
+            .set(hardware_encoder::Trust::Testing);
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let trust = if hardware_encoder::test().await {
+                    hardware_encoder::Trust::Works
+                } else {
+                    hardware_encoder::Trust::Broken
+                };
+                obj.imp().hardware_trust.set(trust);
+                obj.use_tested_hardware();
+            }
+        ));
     }
 
     fn on_pipeline_error(&self, err: &gst::message::Error) {
@@ -1067,6 +1338,32 @@ impl Viewfinder {
             err.error(),
             err.debug()
         );
+
+        let imp = self.imp();
+        if imp.uses_hardware.get() && imp.is_recording_video.borrow().is_some() {
+            let has_output = imp.pipeline().encoder.has_output();
+            let is_broken = imp.hardware_trust.get() == hardware_encoder::Trust::Broken;
+            if is_broken && imp.is_stopping_recording.get() {
+                // watch_end() is saving what there is, this is what comes with it
+                return;
+            }
+            if !has_output {
+                self.give_up_hardware();
+                return;
+            }
+            if err.src().is_some_and(hardware_encoder::is_hardware_encoder) {
+                imp.hardware_trust.set(hardware_encoder::Trust::Broken);
+                if imp.is_stopping_recording.get() {
+                    // watch_end() is already waiting
+                    return;
+                }
+                if let Err(err) = self.stop_recording() {
+                    log::error!("Could not stop recording: {err}");
+                }
+                return;
+            }
+            self.close_encoder();
+        }
 
         self.cancel_current_operation();
 
@@ -1086,6 +1383,8 @@ impl Viewfinder {
             self.emit_recording_done(None);
         }
         imp.is_stopping_recording.set(false);
+        imp.is_capturing.set(false);
+        self.set_next_camera();
     }
 
     fn emit_picture_done(&self, file: Option<&gio::File>) {
@@ -1104,10 +1403,8 @@ impl Viewfinder {
     fn set_tags(&self) {
         let imp = self.imp();
 
-        let tagsetter = imp
-            .camerabin()
-            .dynamic_cast_ref::<gst::TagSetter>()
-            .unwrap();
+        let camerabin = imp.camerabin();
+        let tagsetter = camerabin.dynamic_cast_ref::<gst::TagSetter>().unwrap();
         tagsetter.add_tag::<gst::tags::ApplicationName>(
             crate::APP_ID.get().unwrap(),
             gst::TagMergeMode::Replace,
@@ -1138,6 +1435,182 @@ impl Viewfinder {
         }
     }
 
+    /// Makes the pipeline, without a camera.
+    fn create_pipeline(&self) {
+        let imp = self.imp();
+
+        let camerabin = gst::ElementFactory::make("camerabin")
+            .property("location", None::<&str>)
+            .build()
+            .expect("Missing GStreamer Bad Plug-ins");
+        recording::lengthen_queue(&camerabin);
+        let encoder = hardware_encoder::Encoder::default();
+        encoder.watch(&camerabin);
+
+        let bus = camerabin.bus().unwrap();
+        let watch = bus
+            .add_watch_local(glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move |_, msg| {
+                    obj.on_bus_message(msg);
+                    glib::ControlFlow::Continue
+                }
+            ))
+            .unwrap();
+
+        let tee = crate::PipelineTee::new();
+
+        let paintablesink = gst::ElementFactory::make("gtk4paintablesink")
+            .build()
+            .expect("Missing gst-plugin-gtk4");
+
+        let paintable = paintablesink.property::<gdk::Paintable>("paintable");
+
+        let is_yuv_natively_supported = {
+            let yuv_caps = gst_video::video_make_raw_caps(&[gst_video::VideoFormat::Yuy2]).build();
+            !paintablesink
+                .pad_template("sink")
+                .unwrap()
+                .caps()
+                .intersect(&yuv_caps)
+                .is_empty()
+        };
+        let sink = if is_yuv_natively_supported {
+            let bin = gst::Bin::default();
+
+            bin.add(&paintablesink).unwrap();
+            bin.add_pad(
+                &gst::GhostPad::with_target(&paintablesink.static_pad("sink").unwrap()).unwrap(),
+            )
+            .unwrap();
+
+            bin.upcast()
+        } else {
+            let is_gl_supported = paintable
+                .property::<Option<gdk::GLContext>>("gl-context")
+                .is_some();
+            if is_gl_supported {
+                gst::ElementFactory::make("glsinkbin")
+                    .property("sink", &paintablesink)
+                    .build()
+                    .expect("Missing GStreamer Base Plug-ins")
+            } else {
+                let bin = gst::Bin::default();
+                let convert = gst::ElementFactory::make("videoconvert")
+                    .build()
+                    .expect("Missing GStreamer Base Plug-ins");
+
+                bin.add(&convert).unwrap();
+                bin.add(&paintablesink).unwrap();
+                convert.link(&paintablesink).unwrap();
+
+                bin.add_pad(
+                    &gst::GhostPad::with_target(&convert.static_pad("sink").unwrap()).unwrap(),
+                )
+                .unwrap();
+
+                bin.upcast()
+            }
+        };
+
+        tee.add_branch(&sink);
+        camerabin.set_property("viewfinder-sink", &tee);
+
+        let video_filter = ZoomFilter::scaling().expect("Missing GStreamer Plug-ins");
+        camerabin.set_property("video-filter", video_filter.element());
+        let has_frame = Arc::new(AtomicBool::new(false));
+        video_filter
+            .element()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(
+                gst::PadProbeType::BUFFER,
+                glib::clone!(
+                    #[strong]
+                    has_frame,
+                    move |_, _| {
+                        has_frame.store(true, Ordering::Relaxed);
+                        gst::PadProbeReturn::Ok
+                    }
+                ),
+            );
+
+        let caps_video = gst_video::video_make_raw_caps(&[
+            gst_video::VideoFormat::I420,
+            gst_video::VideoFormat::Nv12,
+        ])
+        .build();
+        camerabin.set_property("video-capture-caps", caps_video);
+
+        let image_filter = ZoomFilter::cropping().expect("Missing GStreamer Plug-ins");
+        camerabin.set_property("image-filter", image_filter.element());
+        let zoom_filters = [video_filter, image_filter];
+        for filter in &zoom_filters {
+            filter.set_zoom(self.zoom());
+        }
+
+        imp.picture.set_paintable(Some(&paintable));
+
+        imp.pipeline.replace(Some(Rc::new(Pipeline {
+            camerabin,
+            tee,
+            zoom_filters,
+            camera_element: OnceCell::new(),
+            capsfilter: OnceCell::new(),
+            encoder,
+            has_frame,
+            bus_watch: RefCell::new(Some(watch)),
+        })));
+    }
+
+    /// Goes on with a new pipeline, whether or not the one there is can still be stopped.
+    fn replace_pipeline(&self) {
+        let imp = self.imp();
+
+        let released = retire(imp.pipeline());
+        imp.is_capturing.set(false);
+        imp.is_closing_encoder.set(false);
+        imp.stops_when_closed.set(false);
+
+        if imp.is_taking_picture.take() {
+            self.emit_picture_done(None);
+        }
+
+        self.create_pipeline();
+        if imp.qrcode_branch.take().is_some() {
+            imp.add_qrcode_branch();
+        }
+        if let Some(camera) = self.camera()
+            && let Err(err) = self.setup_camera_element(&camera)
+        {
+            log::error!("Could not set up the camera again: {err}");
+            imp.set_state(ViewfinderState::Error);
+        }
+        self.setup_recording();
+
+        let pipeline = imp.pipeline();
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            async move {
+                let _ = glib::future_with_timeout(RELEASE_TIMEOUT, released).await;
+                if obj.is_current(&pipeline)
+                    && obj.is_realized()
+                    && matches!(obj.state(), ViewfinderState::Ready)
+                {
+                    obj.resume_stream();
+                }
+            }
+        ));
+    }
+
+    fn is_current(&self, pipeline: &Rc<Pipeline>) -> bool {
+        Rc::ptr_eq(pipeline, &self.imp().pipeline())
+    }
+
     fn setup_recording(&self) {
         use gst_pbutils::encoding_profile::EncodingProfileBuilder;
         use gst_pbutils::{ElementProperties, ElementPropertiesMapItem};
@@ -1147,6 +1620,12 @@ impl Viewfinder {
             .and_then(|camera| crate::utils::caps::recording_bitrate(&camera.best_caps()))
             .map_or(DEFAULT_BITRATE, |bitrate| bitrate.max(DEFAULT_BITRATE));
         log::debug!("Recording at {bitrate} kbit/s");
+
+        // Not used: it has no test and no way back to software, unlike the one for H.264. Before the
+        // first start, when encodebin lists its encoders, whatever the format is then
+        if let Some(encoder) = gst::Registry::get().lookup_feature("v4l2vp8enc") {
+            encoder.set_rank(gst::Rank::NONE);
+        }
 
         let economical = recording::is_economical();
         let video_properties_map = recording::video_properties(bitrate, economical);
@@ -1181,14 +1660,30 @@ impl Viewfinder {
                     }
                     hw_encoder_found = true;
                 }
-                if let Some(encoder) = registry.lookup_feature("v4l2h264enc") {
-                    if self.enable_hw_encoding() {
-                        encoder.set_rank(gst::Rank::PRIMARY + 1);
-                    } else {
-                        encoder.set_rank(gst::Rank::NONE);
+                let mut uses_v4l2 = false;
+                let mut software_encoder = None;
+                if let Some(encoder) = registry.lookup_feature(hardware_encoder::NAME) {
+                    use hardware_encoder::Trust;
+
+                    // The first setup starts the test, which sets up again if the encoder works
+                    let trust = self.imp().hardware_trust.get();
+                    if self.enable_hw_encoding()
+                        && trust == Trust::Untested
+                        && !has_va_encoder()
+                        && hardware_encoder::is_accessible()
+                    {
+                        self.test_hardware();
                     }
-                    hw_encoder_found = true;
+                    uses_v4l2 =
+                        self.enable_hw_encoding() && trust == Trust::Works && !has_va_encoder();
+                    hw_encoder_found |= uses_v4l2;
+                    // In encodebin's list, but only used when the profile names it
+                    encoder.set_rank(gst::Rank::MARGINAL);
+                    if !has_va_encoder() {
+                        software_encoder = Some(recording::software_h264(economical));
+                    }
                 }
+                self.imp().uses_hardware.set(uses_v4l2);
                 recording::rank_software_h264(economical);
                 log::debug!(
                     "Setting up recording with h264/mp4 profile {} hw acceleration",
@@ -1204,7 +1699,17 @@ impl Viewfinder {
                     .name("MP4 audio/video")
                     .description("Standard MP4/H264/MP3");
 
-                let video_profile = recording::h264_profile(video_properties_map);
+                let video_profile = if uses_v4l2 {
+                    let caps = self.camera().map(|camera| camera.best_caps());
+                    let size = caps
+                        .as_ref()
+                        .and_then(|caps| caps.structure(0))
+                        .and_then(|s| Some((s.get("width").ok()?, s.get("height").ok()?)))
+                        .unwrap_or((1920, 1080));
+                    recording::v4l2_profile(size)
+                } else {
+                    recording::h264_profile(video_properties_map, software_encoder)
+                };
                 container_profile = container_profile.add_profile(video_profile);
 
                 if !self.disable_audio_recording() {
@@ -1229,14 +1734,6 @@ impl Viewfinder {
                     hw_encoder_found = true;
                 }
                 if let Some(encoder) = registry.lookup_feature("vavp8enc") {
-                    if self.enable_hw_encoding() {
-                        encoder.set_rank(gst::Rank::PRIMARY + 1);
-                    } else {
-                        encoder.set_rank(gst::Rank::NONE);
-                    }
-                    hw_encoder_found = true;
-                }
-                if let Some(encoder) = registry.lookup_feature("v4l2vp8enc") {
                     if self.enable_hw_encoding() {
                         encoder.set_rank(gst::Rank::PRIMARY + 1);
                     } else {
@@ -1341,7 +1838,8 @@ impl Viewfinder {
         gst::Element::link_many([device_src, &capsfilter, &decodebin3])?;
         track_camera_orientation(device_src, self.imp().camera_orientation.clone());
 
-        self.imp().capsfilter.set(capsfilter).unwrap();
+        let pipeline = self.imp().pipeline();
+        pipeline.capsfilter.set(capsfilter).unwrap();
 
         let (sender, receiver) = futures_channel::oneshot::channel::<bool>();
         let sender = std::sync::Arc::new(std::sync::Mutex::new(Some(sender)));
@@ -1364,7 +1862,7 @@ impl Viewfinder {
             self,
             async move {
                 let has_succeeded = receiver.await.unwrap_or_default();
-                if !has_succeeded {
+                if !has_succeeded && viewfinder.is_current(&pipeline) {
                     viewfinder.imp().set_state(ViewfinderState::Error);
                 }
             }
@@ -1387,18 +1885,19 @@ impl Viewfinder {
     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
         let imp = self.imp();
 
-        if let Some(element) = imp.camera_element.get() {
+        let pipeline = imp.pipeline();
+        if let Some(element) = pipeline.camera_element.get() {
             camera.reconfigure(element)?;
         } else {
             let element = camera.create_element()?;
 
             let wrapper = self.create_camera_element(&element)?;
-            imp.camerabin().set_property("camera-source", &wrapper);
+            pipeline.camerabin.set_property("camera-source", &wrapper);
 
-            imp.camera_element.set(element).unwrap();
+            pipeline.camera_element.set(element).unwrap();
         }
 
-        if let Some(capsfilter) = imp.capsfilter.get() {
+        if let Some(capsfilter) = pipeline.capsfilter.get() {
             let caps = camera.best_caps();
             capsfilter.set_property("caps", &caps);
         }
@@ -1424,6 +1923,79 @@ impl Viewfinder {
             self.setup_recording();
         }
     }
+}
+
+/// Stops a pipeline that may hang, in a thread of its own. The result comes when its camera is free.
+///
+/// The camera goes first: it is what the next pipeline needs. The rest may take as long as it likes.
+fn retire(pipeline: Rc<Pipeline>) -> futures_channel::oneshot::Receiver<()> {
+    let (camera_sender, camera_receiver) = futures_channel::oneshot::channel();
+    let (sender, receiver) = futures_channel::oneshot::channel();
+
+    // Nothing it says counts any more
+    pipeline.bus_watch.take();
+    let camerabin = pipeline.camerabin.clone();
+    let camera = camerabin
+        .property::<Option<gst::Element>>("camera-source")
+        .and_then(|source| source.property::<Option<gst::Element>>("video-source"));
+    let preview = pipeline.tee.clone();
+    let close = pipeline.encoder.close();
+    log::debug!("Stopping the old pipeline");
+    std::thread::spawn(move || {
+        release_camera(preview.upcast_ref(), camera.as_ref());
+        drop(preview);
+        drop(camera);
+        log::debug!("The camera of the old pipeline is free");
+        let _ = camera_sender.send(());
+
+        close();
+        if let Err(err) = camerabin.set_state(gst::State::Null) {
+            log::error!("Could not stop the old pipeline: {err}");
+        }
+        drop(camerabin);
+        let _ = sender.send(());
+    });
+    // Its widgets' part has to be freed here, and only after it stopped
+    glib::spawn_future_local(async move {
+        if receiver.await.is_ok() {
+            log::debug!("The old pipeline has stopped");
+        }
+        drop(pipeline);
+    });
+
+    camera_receiver
+}
+
+/// Stops the camera of a pipeline whose encoder may hang, and the preview before it.
+///
+/// The preview may be waiting for the time of its next frame while the camera's thread waits for the
+/// preview. Stopping the camera first would then wait for both: its clock stops with it, so that time
+/// never comes. The camera would keep its buffers, and the next pipeline soon get no more frames.
+fn release_camera(preview: &gst::Element, camera: Option<&gst::Element>) {
+    for element in std::iter::once(preview).chain(camera) {
+        element.set_locked_state(true);
+        if let Err(err) = element.set_state(gst::State::Null) {
+            log::error!("Could not stop {}: {err}", element.name());
+        }
+    }
+}
+
+/// Removes the file of a recording without a frame, or without an end. No player opens it.
+fn remove_recording(location: &Path) {
+    match std::fs::remove_file(location) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            log::error!("Could not remove the failed recording: {err}");
+        }
+        _ => (),
+    }
+}
+
+/// Whether there is an encoder of a computer's graphics, which goes before the one of a phone's chip.
+fn has_va_encoder() -> bool {
+    let registry = gst::Registry::get();
+    ["vah264lpenc", "vah264enc"]
+        .iter()
+        .any(|name| registry.lookup_feature(name).is_some())
 }
 
 /// The centred rectangle of the given aspect ratio that fits into an area.
@@ -1558,6 +2130,35 @@ mod tests {
             fit(780.0, 360.0, 0.5),
             graphene::Rect::new(300.0, 0.0, 180.0, 360.0)
         );
+    }
+
+    /// The preview waits for a time that doesn't come, and the camera for room in front of it.
+    #[test]
+    fn test_release_camera() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc name=camera ! queue max-size-buffers=1 ! fakesink name=preview sync=true ts-offset=3600000000000",
+        )
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(5)).0.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let preview = pipeline.by_name("preview").unwrap();
+        let camera = pipeline.by_name("camera").unwrap();
+        std::thread::spawn(move || {
+            release_camera(&preview, Some(&camera));
+            sender.send(()).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     #[test]
