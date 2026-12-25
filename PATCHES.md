@@ -43,8 +43,9 @@ stay in memory, the order of the modes.
 
 `tests/phone/run.sh` uses the installed app with virtual fingers at 360x780, with two cameras in a PipeWire of its own
 and mocks of the lock screen, the sensor, the screen, the volume keys and the portals. It needs `mutter`, `gjs`,
-`gir1.2-gtk-4.0`, `gstreamer1.0-python3-plugin-loader`, `gstreamer1.0-plugins-ugly`, `pipewire`, `wireplumber`,
-`ffmpeg`, `python3-gi` and the GStreamer plugins.
+`gir1.2-gtk-4.0`, `gstreamer1.0-plugins-ugly`, `pipewire`, `wireplumber`, `ffmpeg`, `python3-gi` and the GStreamer
+plugins. The made-up encoder is written in Python and needs `gstreamer1.0-python3-plugin-loader` and `libpython3-dev`:
+the loader looks for `libpython3.x.so`, which only the latter has.
 `APP=/usr/bin/snapshot tests/phone/run.sh` runs the same with Debian's app, which has to fail.
 
 The tests draw with Cairo (`GSK_RENDERER=cairo`): with software GL in a container both the unchanged and this app crash
@@ -55,6 +56,10 @@ of the encoder only with `x264enc`, `openh264enc` and `camerabin` installed, and
 
 ## Upstream, to file by hand
 
+- A recording that is stopped before its first frame never ends, and the shutter stays busy. `wrappercamerabinsrc` gives
+  up the recording without telling `camerabin` (GStreamer, gst-plugins-bad 1.28, and GNOME/snapshot 51.0).
+- `camerabin` keeps the encoder open between recordings, only set to READY. Venus then gives no frame of the next one,
+  which is a fault below the app, but it also keeps the device from everyone else (GStreamer, gst-plugins-bad 1.28).
 - Opening the gallery during a recording leaves a video without an end, which no player opens (GNOME/snapshot, 51.0).
 - Coming back to the window while the gallery is open starts the camera (GNOME/snapshot, 51.0).
 - A video recorded after the camera was stopped and started again, for example by a visit to the gallery, is empty.

@@ -70,9 +70,17 @@ A wide window only gets the zoom button and the larger menu of a picture.
 - **16 Mbit/s for 1080p from that encoder, 8 for 720p.** `x264enc` gets 9.1 and 4.1. A minute of 1080p is about 120 MB
   instead of 70. An encoder in hardware usually needs more bits for the same picture; the two are not compared yet. It
   needs a kernel with atoll-os/linux-fajita#32: there it gave 16.8 Mbit/s for 16 and 8.2 for 8, without it 127 for 16.
+- **Every recording gets a freshly opened encoder.** `camerabin` leaves it open after a recording, only stopped, and Venus
+  then gives no frame of the next one. The app opens it before and closes it after each recording, in a thread, so the
+  preview goes on. A tap on the shutter while a recording still ends starts the next one after it, and another camera
+  chosen then is used after it.
 - **A recording doesn't wait for a broken encoder.** Without a frame after 2.5 s it starts again in software; the first
-  seconds are lost, the recording goes on. If the encoder doesn't even let the pipeline stop, the camera shows an error
-  until the app restarts, and the window stays usable.
+  seconds are lost, the recording goes on. If the encoder doesn't come back from the end of a recording, the file is
+  finished after 3 s with what there is. If nothing can be saved the file is removed and the app says so.
+- **An encoder that hangs doesn't take the camera with it.** The app leaves the whole pipeline behind, makes a new one and
+  records in software until it is restarted or the switch is turned off and on. What is left behind may end when the
+  kernel lets it.
+- **Stopped before the first frame**, a recording ends too. In 51.0 the app then waits for its end forever.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
@@ -147,3 +155,6 @@ The recording no longer gets there, so this app needs no patch of PipeWire. Anot
     video of a minute, upright and sideways, with sound and zoom: whole, smooth, about 120 MB, how warm is the
     phone? Does it look at least as good as one with the switch off? How long does the preview take to appear, with the
     encoder's test at the start?
+16. On that kernel, three recordings one after the other, the second right after the first: all whole, and the log has no
+    `No frame from v4l2h264enc`? Does the preview go on in between? After an encoder that hangs: is the preview back within
+    a few seconds, do photos, videos and the other camera work, and is there no empty file?

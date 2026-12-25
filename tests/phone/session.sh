@@ -16,8 +16,9 @@ dbus-run-session -- bash -c '
  mutter --headless --wayland --no-x11 --virtual-monitor $SIZE >mutter.log 2>&1 &
  for i in $(seq 100); do ls wayland-? >/dev/null 2>&1 && break; sleep .1; done
  export WAYLAND_DISPLAY=$(ls -d wayland-? | head -1)
- "$HERE"/camera.py "Built-in Back Camera" back smpte >camera.log 2>&1 &
- "$HERE"/camera.py "Built-in Front Camera" front ball >camera2.log 2>&1 &
+ # pipewiresink crashes now and then when a reader leaves
+ { "$HERE"/camera.py "Built-in Back Camera" back smpte >camera.log 2>&1; touch camera-gone; } &
+ { "$HERE"/camera.py "Built-in Front Camera" front ball >camera2.log 2>&1; touch camera-gone; } &
  sleep 1.5
  # pipewiresink mostly does not come back after its last reader left, so there is another one
  for c in back front; do gst-launch-1.0 -q pipewiresrc target-object=test-$c ! fakesink sync=false >/dev/null 2>&1 & done

@@ -3,12 +3,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger hardware silent fails hangs closed"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger hardware silent short fails breaks hangs ends closes closed quick"
 if [ -z "$INSIDE" ]; then
- r=0; for t in ${@:-$ALL}; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t" || r=1; done; exit $r
+ r=0; for t in ${@:-$ALL}; do
+  unset CAMERA_RATE; [ "$t" = quick ] && export CAMERA_RATE=1/2 # a frame every two seconds
+  # again only if it was the test camera that crashed, which says nothing about the app
+  for i in 1 2 3; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t"; e=$?; [ $e = 77 ] || break; done
+  [ $e = 0 ] || r=1
+ done; exit $r
 fi
 
-S=org.gnome.Snapshot SHUTTER="180 736" GALLERY="102 736" CONTROL=0xffe3 SUPER=0xffeb FAILED=0
+S=org.gnome.Snapshot SHUTTER="180 736" GALLERY="102 736" SWITCH="258 736" CONTROL=0xffe3 SUPER=0xffeb FAILED=0
 LOG=$XDG_RUNTIME_DIR/app.log MOCK=$XDG_RUNTIME_DIR/mock.json CALLS=$XDG_RUNTIME_DIR/calls.log
 drive() { gjs -m "$HERE"/drive.js "$@"; }
 mock() { echo "$1" > "$MOCK"; sleep .5; }
@@ -128,29 +133,74 @@ finger() {
 # encoder BEHAVIOUR SECONDS: a recording with a made-up encoder of the phone's chip, see plugins/python
 encoder() {
  export FAKE_ENCODER=$1 GST_PLUGIN_PATH=$HERE/plugins; gsettings set $S enable-hardware-encoding true
- gst-inspect-1.0 v4l2h264enc >/dev/null 2>&1 || { echo "FAIL no made-up encoder: gstreamer1.0-python3-plugin-loader?"; exit 1; }
+ gst-inspect-1.0 v4l2h264enc >/dev/null 2>&1 || { echo "FAIL no made-up encoder: gstreamer1.0-python3-plugin-loader, libpython3-dev?"; exit 1; }
  start; unset GST_PLUGIN_PATH; drive key 0x72 wait 500 tap $SHUTTER wait "$2"000
 }
-# recorded: the encoder of the finished video. The made-up one leaves "subme=7" in it
+# recorded N: the encoders of the last N videos, once these are whole. The made-up one leaves "subme=7" in them
 recorded() {
- local i f="$HOME"/Videos/Camera/*; drive tap $SHUTTER wait 300
- for i in $(seq 100); do [ "$(size $f)" = 1280x720 ] && break; sleep .1; done
- [ "$(size $f)" = 1280x720 ] || { echo "no whole video, $(stat -c %s $f 2>&1) bytes"; return; }
- grep -aq "subme=7" $f && echo hardware || echo software
+ local i f n=0
+ for i in $(seq 120); do
+  n=0; while read -r f; do [ "$(size "$f")" = 1280x720 ] && n=$((n + 1)); done < <(ls -d "$HOME"/Videos/Camera/* 2>/dev/null | tail -n "$1")
+  [ $n = "$1" ] && break; sleep .1
+ done
+ [ $n = "$1" ] || { echo "only $n whole: $(stat -c %s "$HOME"/Videos/Camera/* 2>&1 | tr '\n' ' ')bytes"; return; }
+ ls -d "$HOME"/Videos/Camera/* | tail -n "$1" | while read -r f; do grep -aq "subme=7" "$f" && echo hardware || echo software; done | paste -sd' '
 }
-window() { drive key2 $CONTROL 0x2c wait 700; is "the window answers" "$(at 326 442)" other; }
-hardware() { encoder works 3; is "recorded with" "$(recorded)" hardware; window; }
-silent() { encoder silent 7; is "no frame, recorded again with" "$(recorded)" software; window; }
+videos() { ls "$HOME"/Videos/Camera 2>/dev/null | wc -l; }
+# afterwards: the camera is on, takes a picture and can be changed, and the window answers. The test cameras can be
+# changed only once: the first one doesn't come back, with or without this encoder
+afterwards() {
+ is "the camera" "$(camera)" on
+ drive key 0x70 wait 500 tap $SHUTTER wait 1200; is "a picture" "$(size "$HOME"/Pictures/Camera/*)" 1280x720
+ [ "$(gsettings get $S last-camera-id)" = "'Built-in Front Camera'" ] ||
+  { drive tap $SWITCH wait 1500 tap $SHUTTER wait 1200
+    is "a picture of the other camera" "$(for f in "$HOME"/Pictures/Camera/*; do size "$f"; done | paste -sd' ')" "1280x720 1280x720"; }
+ drive key2 $CONTROL 0x2c wait 700; is "the window answers" "$(at 326 442)" other
+}
+hardware() {
+ # the second recording starts 0.2 s after the end of the first
+ encoder works 2; drive tap $SHUTTER wait 200 tap $SHUTTER wait 2000 tap $SHUTTER wait 1500 tap $SHUTTER wait 2000 tap $SHUTTER
+ is "three recordings with" "$(recorded 3)" "hardware hardware hardware"; is "videos" "$(videos)" 3
+ is "new pipelines" "$(grep -c "old pipeline" "$LOG")" 0; afterwards
+}
+silent() { encoder silent 6; drive tap $SHUTTER; is "no frame, recorded again with" "$(recorded 1)" software; is "videos" "$(videos)" 1; afterwards; }
+short() {
+ # stopped before anything can start again: there is nothing to save
+ encoder silent 1; local before=$(at 60 660); drive tap $SHUTTER wait 3000 shot "$XDG_RUNTIME_DIR/toast.png"
+ is "a message" "$before $(at 60 660)" "black other"
+ is "told" "$(grep -c "Didn't find any file" "$LOG")" 1; is "videos" "$(videos)" 0; afterwards
+}
+# started and stopped before the first frame, in software
+quick() {
+ start; drive key 0x72 wait 500 key 0x74 key 0x74 wait 5000 key 0x74 wait 7000 key 0x74
+ is "the next one with" "$(recorded 1)" software; is "none is left without an end" "$(recorded "$(videos)" | grep -c only)" 0
+}
 fails() {
- encoder fails 4; is "an error, recorded again with" "$(recorded)" software
- rm "$HOME"/Videos/Camera/*; drive tap $SHUTTER wait 3000; is "the next one with" "$(recorded)" software; window
+ encoder fails 4; drive tap $SHUTTER; is "an error, recorded again with" "$(recorded 1)" software
+ drive tap $SHUTTER wait 2000 tap $SHUTTER; is "the next one with" "$(recorded 2)" "software software"; afterwards
+}
+breaks() {
+ encoder breaks 5; is "saved before the error, with" "$(recorded 1)" hardware
+ drive tap $SHUTTER wait 2000 tap $SHUTTER; is "the next one with" "$(recorded 2)" "hardware software"; afterwards
 }
 hangs() {
- encoder hangs 7; is "the pipeline is given up" "$(grep -c "doesn't stop" "$LOG")" 1; window
+ encoder hangs 6; drive tap $SHUTTER; is "recorded again with" "$(recorded 1)" software
+ drive tap $SHUTTER wait 2000 tap $SHUTTER; is "the next one with" "$(recorded 2)" "software software"; is "videos" "$(videos)" 2; afterwards
+}
+ends() {
+ # the camera is changed while the end hangs, and a recording asked for
+ encoder ends 2; drive tap $SHUTTER wait 500 tap $SWITCH wait 300 tap $SHUTTER wait 5000 tap $SHUTTER
+ is "saved without its end, then" "$(recorded 2)" "hardware software"; is "videos" "$(videos)" 2
+ is "changed" "$(gsettings get $S last-camera-id)" "'Built-in Front Camera'"; afterwards
+}
+closes() {
+ encoder closes 2; drive tap $SHUTTER wait 500 tap $SHUTTER wait 6000 tap $SHUTTER
+ is "the second one in software" "$(recorded 2)" "hardware software"; is "videos" "$(videos)" 2; afterwards
 }
 closed() {
- export FAKE_DEVICE=/dev/a-closed-node; encoder works 3; is "recorded with" "$(recorded)" software
- is "not tried" "$(grep -c "v4l2h264enc works" "$LOG")" 0; window
+ export FAKE_DEVICE=/dev/a-closed-node; encoder works 3; drive tap $SHUTTER; is "recorded with" "$(recorded 1)" software
+ is "not tried" "$(grep -c "v4l2h264enc works" "$LOG")" 0; afterwards
 }
-"$1"; kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
+"$1"; [ $FAILED = 1 ] && [ -e "$XDG_RUNTIME_DIR"/camera-gone ] && { echo "the test camera crashed"; exit 77; }
+kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
 exit $FAILED
