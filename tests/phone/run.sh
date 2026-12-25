@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share strea
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do
   unset CAMERA_RATE; [ "$t" = quick ] && export CAMERA_RATE=1/2 # a frame every two seconds
-  # again only if it was the test camera that crashed, which says nothing about the app
+  # again only if it was the test camera that crashed or stalled by itself, which says nothing about the app
   for i in 1 2 3; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t"; e=$?; [ $e = 77 ] || break; done
   [ $e = 0 ] || r=1
  done; exit $r
@@ -146,6 +146,8 @@ recorded() {
  [ $n = "$1" ] || { echo "only $n whole: $(stat -c %s "$HOME"/Videos/Camera/* 2>&1 | tr '\n' ' ')bytes"; return; }
  ls -d "$HOME"/Videos/Camera/* | tail -n "$1" | while read -r f; do grep -aq "subme=7" "$f" && echo hardware || echo software; done | paste -sd' '
 }
+# ended: the pipeline with the failed encoder let go of the camera. If not, a camera that stalls is no accident
+ended() { local n=$(grep -c "old pipeline has stopped" "$LOG"); is "the old pipeline ended" "$n" 1; [ "$n" = 1 ] || HELD=1; }
 videos() { ls "$HOME"/Videos/Camera 2>/dev/null | wc -l; }
 # afterwards: the camera is on, takes a picture and can be changed, and the window answers. The test cameras can be
 # changed only once: the first one doesn't come back, with or without this encoder
@@ -163,7 +165,7 @@ hardware() {
  is "three recordings with" "$(recorded 3)" "hardware hardware hardware"; is "videos" "$(videos)" 3
  is "new pipelines" "$(grep -c "old pipeline" "$LOG")" 0; afterwards
 }
-silent() { encoder silent 6; drive tap $SHUTTER; is "no frame, recorded again with" "$(recorded 1)" software; is "videos" "$(videos)" 1; afterwards; }
+silent() { encoder silent 6; drive tap $SHUTTER; is "no frame, recorded again with" "$(recorded 1)" software; ended; is "videos" "$(videos)" 1; afterwards; }
 short() {
  # stopped before anything can start again: there is nothing to save
  encoder silent 1; local before=$(at 60 660); drive tap $SHUTTER wait 3000 shot "$XDG_RUNTIME_DIR/toast.png"
@@ -176,11 +178,11 @@ quick() {
  is "the next one with" "$(recorded 1)" software; is "none is left without an end" "$(recorded "$(videos)" | grep -c only)" 0
 }
 fails() {
- encoder fails 4; drive tap $SHUTTER; is "an error, recorded again with" "$(recorded 1)" software
+ encoder fails 4; drive tap $SHUTTER; is "an error, recorded again with" "$(recorded 1)" software; ended
  drive tap $SHUTTER wait 2000 tap $SHUTTER; is "the next one with" "$(recorded 2)" "software software"; afterwards
 }
 breaks() {
- encoder breaks 5; is "saved before the error, with" "$(recorded 1)" hardware
+ encoder breaks 5; is "saved before the error, with" "$(recorded 1)" hardware; ended
  drive tap $SHUTTER wait 2000 tap $SHUTTER; is "the next one with" "$(recorded 2)" "hardware software"; afterwards
 }
 hangs() {
@@ -202,5 +204,8 @@ closed() {
  is "not tried" "$(grep -c "v4l2h264enc works" "$LOG")" 0; afterwards
 }
 "$1"; [ $FAILED = 1 ] && [ -e "$XDG_RUNTIME_DIR"/camera-gone ] && { echo "the test camera crashed"; exit 77; }
+# a camera without frames may also be one whose buffers the app still holds. That is a fault of the app
+[ $FAILED = 1 ] && [ -z "$HELD" ] && grep -qs stalled "$XDG_RUNTIME_DIR"/camera*.log &&
+ [ "$(grep -c "Stopping the old pipeline" "$LOG")" = "$(grep -c "camera of the old pipeline is free" "$LOG")" ] && { echo "the test camera stalled"; exit 77; }
 kill -0 $PID 2>/dev/null || [ "$1" = delete ] || is "the app" gone running
 exit $FAILED
