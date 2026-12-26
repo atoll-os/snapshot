@@ -26,7 +26,10 @@ use crate::zoom::ZoomFilter;
 /// [`crate::utils::caps::recording_bitrate`].
 const DEFAULT_BITRATE: u32 = 2048;
 const PROVIDER_TIMEOUT: u64 = 2;
-const MAXIMUM_ZOOM: f64 = 4.0;
+/// How long to wait for other cameras after the first one. They come one by one, in any order.
+const CAMERAS_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+/// The largest digital zoom of a [`Viewfinder`]
+pub const MAXIMUM_ZOOM: f64 = 4.0;
 
 /// How long a new pipeline waits for the camera of the one before.
 const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -96,6 +99,8 @@ mod imp {
 
         pub is_stopping_recording: Cell<bool>,
         pub is_taking_picture: Cell<bool>,
+        /// Whether the first camera is there and others may follow
+        pub waits_for_cameras: Cell<bool>,
         /// What is known about the encoder of the chip
         pub(crate) hardware_trust: Cell<hardware_encoder::Trust>,
         /// Whether recordings are set up for the encoder of the chip
@@ -366,16 +371,15 @@ mod imp {
             devices.connect_camera_added(glib::clone!(
                 #[weak]
                 obj,
-                move |_, camera| {
-                    if matches!(
-                        obj.state(),
-                        ViewfinderState::NoCameras
-                            | ViewfinderState::Loading
-                            | ViewfinderState::Error
-                    ) {
+                move |_, camera| match obj.state() {
+                    ViewfinderState::NoCameras | ViewfinderState::Loading => {
+                        obj.start_with_first_camera();
+                    }
+                    ViewfinderState::Error => {
                         obj.imp().set_state(ViewfinderState::Ready);
                         obj.set_camera(Some(camera.clone()));
                     }
+                    ViewfinderState::Ready => (),
                 }
             ));
 
@@ -387,7 +391,7 @@ mod imp {
                     if Some(camera) == imp.camera.borrow().as_ref() {
                         obj.cancel_current_operation();
 
-                        let next_camera = devices.camera(0);
+                        let next_camera = devices.first_camera();
                         let is_none = next_camera.is_none();
                         obj.set_camera(next_camera);
                         if is_none {
@@ -699,6 +703,11 @@ impl Viewfinder {
         imp.is_taking_picture.set(false);
         self.emit_picture_done(None);
         self.update_frame_size();
+    }
+
+    /// Whether a picture is being taken. The camera can't be changed meanwhile.
+    pub fn is_taking_picture(&self) -> bool {
+        self.imp().is_taking_picture.get()
     }
 
     /// Starts recording a video.
@@ -1873,7 +1882,7 @@ impl Viewfinder {
         let imp = self.imp();
         let devices = imp.devices.get().unwrap();
 
-        if let Some(camera) = devices.default_camera().or_else(|| devices.camera(0))
+        if let Some(camera) = devices.default_camera().or_else(|| devices.first_camera())
             && matches!(
                 self.state(),
                 ViewfinderState::NoCameras | ViewfinderState::Loading | ViewfinderState::Error
@@ -1891,6 +1900,33 @@ impl Viewfinder {
                 move || {
                     if matches!(obj.state(), ViewfinderState::Loading) {
                         obj.imp().set_state(ViewfinderState::NoCameras);
+                    }
+                }
+            ),
+        );
+    }
+
+    /// Starts with the main camera of those that show up at about the same time.
+    fn start_with_first_camera(&self) {
+        if self.imp().waits_for_cameras.replace(true) {
+            return;
+        }
+
+        glib::timeout_add_local_once(
+            CAMERAS_DELAY,
+            glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                move || {
+                    let imp = obj.imp();
+                    imp.waits_for_cameras.set(false);
+                    if matches!(
+                        obj.state(),
+                        ViewfinderState::NoCameras | ViewfinderState::Loading
+                    ) && let Some(camera) = imp.devices.get().unwrap().first_camera()
+                    {
+                        imp.set_state(ViewfinderState::Ready);
+                        obj.set_camera(Some(camera));
                     }
                 }
             ),

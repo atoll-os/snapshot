@@ -463,6 +463,14 @@ msgstr ""
 msgid "Zoom"
 msgstr "Zoom"
 
+#: data/resources/ui/camera.ui
+msgid "Wide Angle"
+msgstr "Weitwinkel"
+
+#: data/resources/ui/camera.ui
+msgid "Close-Up"
+msgstr "Nahaufnahme"
+
 #: src/widgets/camera.rs
 msgid "Zoom {zoom}"
 msgstr "Zoom {zoom}"

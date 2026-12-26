@@ -517,19 +517,54 @@
                               </object>
                             </child>
                             <child>
-                              <object class="GtkButton" id="zoom_button">
+                              <object class="GtkBox">
+                                <property name="spacing">12</property>
                                 <property name="halign">center</property>
-                                <property name="tooltip-text" translatable="yes">Zoom</property>
-                                <signal name="clicked" handler="on_zoom_button_clicked" swapped="yes"/>
                                 <child>
-                                  <object class="GtkLabel" id="zoom_label"/>
+                                  <object class="GtkButton" id="wide_button">
+                                    <property name="visible">False</property>
+                                    <property name="tooltip-text" translatable="yes">Wide Angle</property>
+                                    <signal name="clicked" handler="on_wide_button_clicked" swapped="yes"/>
+                                    <child>
+                                      <object class="GtkLabel" id="wide_label"/>
+                                    </child>
+                                    <style>
+                                      <class name="zoombutton"/>
+                                      <class name="circular"/>
+                                      <class name="numeric"/>
+                                      <class name="osd"/>
+                                    </style>
+                                  </object>
                                 </child>
-                                <style>
-                                  <class name="zoombutton"/>
-                                  <class name="circular"/>
-                                  <class name="numeric"/>
-                                  <class name="osd"/>
-                                </style>
+                                <child>
+                                  <object class="GtkButton" id="zoom_button">
+                                    <property name="tooltip-text" translatable="yes">Zoom</property>
+                                    <signal name="clicked" handler="on_zoom_button_clicked" swapped="yes"/>
+                                    <child>
+                                      <object class="GtkLabel" id="zoom_label"/>
+                                    </child>
+                                    <style>
+                                      <class name="zoombutton"/>
+                                      <class name="circular"/>
+                                      <class name="numeric"/>
+                                      <class name="osd"/>
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="macro_button">
+                                    <property name="icon-name">macro-symbolic</property>
+                                    <property name="visible">False</property>
+                                    <property name="tooltip-text" translatable="yes">Close-Up</property>
+                                    <signal name="clicked" handler="on_macro_button_clicked" swapped="yes"/>
+                                    <style>
+                                      <class name="zoombutton"/>
+                                      <class name="circular"/>
+                                      <class name="numeric"/>
+                                      <class name="osd"/>
+                                    </style>
+                                  </object>
+                                </child>
                               </object>
                             </child>
                           </object>

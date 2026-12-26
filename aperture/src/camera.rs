@@ -123,6 +123,43 @@ impl Camera {
             .unwrap_or_default()
     }
 
+    /// How much closer the lens of this camera gets than the main one at the same location, for
+    /// example 0.6 for an ultra wide one, and 1 for the main lens itself.
+    ///
+    /// libcamera doesn't tell. A device describes its lenses with the property `atoll.camera.zoom`
+    /// of the PipeWire nodes.
+    ///
+    /// # Returns
+    ///
+    /// the factor, or `None` if the device doesn't describe this lens.
+    pub fn lens_zoom(&self) -> Option<f64> {
+        self.text_property("atoll.camera.zoom")
+            .as_deref()
+            .and_then(parse_lens_zoom)
+    }
+
+    /// Whether this camera is only for what is right in front of it, from the property
+    /// `atoll.camera.macro` of the PipeWire node.
+    pub fn is_macro(&self) -> bool {
+        self.text_property("atoll.camera.macro").as_deref() == Some("true")
+    }
+
+    /// Whether this is the main one of several lenses.
+    pub fn is_main_lens(&self) -> bool {
+        !self.is_macro() && self.lens_zoom() == Some(1.0)
+    }
+
+    /// Whether this is a lens next to a main one.
+    pub fn is_extra_lens(&self) -> bool {
+        self.is_macro() || self.lens_zoom().is_some_and(|zoom| zoom != 1.0)
+    }
+
+    fn text_property(&self, name: &str) -> Option<String> {
+        self.device()
+            .properties()
+            .and_then(|properties| properties.get::<String>(name).ok())
+    }
+
     /// Gets the `serial` of the device
     ///
     /// For newer pipewire versions this corresponds to the `target-object` of
@@ -159,5 +196,26 @@ impl Camera {
         log::debug!("Using caps: {highest_res_caps:#?}");
 
         highest_res_caps
+    }
+}
+
+fn parse_lens_zoom(zoom: &str) -> Option<f64> {
+    zoom.parse()
+        .ok()
+        .filter(|zoom: &f64| zoom.is_finite() && *zoom > 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_lens_zoom() {
+        assert_eq!(parse_lens_zoom("0.6"), Some(0.6));
+        assert_eq!(parse_lens_zoom("1"), Some(1.0));
+        assert_eq!(parse_lens_zoom("0"), None);
+        assert_eq!(parse_lens_zoom("-1"), None);
+        assert_eq!(parse_lens_zoom("NaN"), None);
+        assert_eq!(parse_lens_zoom("wide"), None);
     }
 }
