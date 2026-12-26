@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom gallery memory delete share stream recording swipe rotation volume finger hardware silent short fails breaks hangs ends closes closed quick"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom zooming gallery memory delete share stream recording swipe rotation volume finger hardware silent short fails breaks hangs ends closes closed quick"
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do
   unset CAMERA_RATE; [ "$t" = quick ] && export CAMERA_RATE=1/2 # a frame every two seconds
@@ -47,6 +47,11 @@ zoom() {
  drive pinch 180 390 40 80 300 wait 300 tap $SHUTTER wait 900; is "pinched to 2x" "$(size "$HOME"/Pictures/Camera/*)" 640x360; rm "$HOME"/Pictures/Camera/*
  drive tap 180 656 wait 200 tap $SHUTTER wait 900; is "back with the button" "$(size "$HOME"/Pictures/Camera/*)" 1280x720; rm "$HOME"/Pictures/Camera/*
  drive key2 $CONTROL 0x2b key2 $CONTROL 0x2b wait 200 tap $SHUTTER wait 900; is "Ctrl and + twice" "$(size "$HOME"/Pictures/Camera/*)" 820x464
+}
+# zooming while recording, by amounts that leave no exact 16:9
+zooming() {
+ start; drive key 0x72 wait 1500 tap $SHUTTER wait 1500 pinch 180 390 40 67 300 pinch 180 390 40 53 300 pinch 180 390 60 41 300 wait 500 tap $SHUTTER wait 2500
+ is "one video" "$(size "$HOME"/Videos/Camera/* | paste -sd' ')" 1280x720; is "without an error" "$(grep -c "Bus Error" "$LOG")" 0
 }
 gallery() {
  pictures 2; start; drive tap $GALLERY wait 900; is "above the picture" "$(at 180 120)" black
