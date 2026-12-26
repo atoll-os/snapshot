@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # run.sh [TEST...]: uses the installed app with fingers in a window of 360x780. APP=... tests another one.
 # Each test has a session of its own and takes about 15 seconds.
-HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom zooming gallery memory delete share stream recording swipe rotation volume finger hardware silent short fails breaks hangs ends closes closed quick"
+HERE=$(cd "$(dirname "$0")" && pwd); ALL="zoom zooming lenses pinch film gallery memory delete share stream recording swipe rotation volume finger hardware silent short fails breaks hangs ends closes closed quick"
 if [ -z "$INSIDE" ]; then
  r=0; for t in ${@:-$ALL}; do
-  unset CAMERA_RATE; [ "$t" = quick ] && export CAMERA_RATE=1/2 # a frame every two seconds
+  unset CAMERA_RATE LENSES; case "$t" in lenses|pinch|film) export LENSES=1;; esac; [ "$t" = quick ] && export CAMERA_RATE=1/2 # a frame every two seconds
   # again only if it was the test camera that crashed or stalled by itself, which says nothing about the app
   for i in 1 2 3; do echo "# $t"; INSIDE=1 "$HERE"/session.sh 360x780 "$HERE"/run.sh "$t"; e=$?; [ $e = 77 ] || break; done
   [ $e = 0 ] || r=1
@@ -52,6 +52,32 @@ zoom() {
 zooming() {
  start; drive key 0x72 wait 1500 tap $SHUTTER wait 1500 pinch 180 390 40 67 300 pinch 180 390 40 53 300 pinch 180 390 60 41 300 wait 500 tap $SHUTTER wait 2500
  is "one video" "$(size "$HOME"/Videos/Camera/* | paste -sd' ')" 1280x720; is "without an error" "$(grep -c "Bus Error" "$LOG")" 0
+}
+# with a main lens (1280x720), a wide one of 0.6x (960x540) and one for close-ups (640x480). A test camera mostly has no
+# more frames when the app comes back to it, so then only the choice of the lens is looked at
+photo() { drive tap $SHUTTER wait 900; size "$HOME"/Pictures/Camera/*; rm "$HOME"/Pictures/Camera/*; }
+lens() { grep -o "Changing to the lens [a-z-]*" "$LOG" | tail -1 | cut -d- -f2; }
+lenses() {
+ local wide="120 656" main="180 656" macro="240 656"
+ start; is "starts with the main lens" "$(photo)" 1280x720
+ drive tap $main wait 300; is "2x of the main lens" "$(photo)" 640x360
+ drive tap $wide wait 1500; is "the wide lens" "$(photo)" 960x540
+ drive tap $macro wait 1500; is "the lens for close-ups" "$(photo)" 640x480
+ drive tap $macro wait 500; is "back from it" "$(lens)" back
+ drive tap $wide wait 500; is "wide again" "$(lens)" wide
+ drive tap $main wait 500; is "and main again" "$(lens)" back
+ drive tap $wide wait 500 tap $SWITCH wait 1500; is "one tap to the front camera" "$(photo) $(gsettings get $S last-camera-id)" "1280x720 'Built-in Front Camera'"
+ drive tap $SWITCH wait 500; is "and one back" "$(gsettings get $S last-camera-id)" "'Built-in Back Camera'"
+}
+pinch() {
+ start; drive tap $SHUTTER pinch 180 390 80 40 300 wait 2500; is "a picture, and pinched meanwhile" "$(size "$HOME"/Pictures/Camera/*)" 1280x720
+ rm "$HOME"/Pictures/Camera/*; is "the wide lens after it" "$(photo)" 960x540
+ drive key2 $CONTROL 0x2b wait 300; is "a part of it, for 0.75x" "$(photo)" 768x432
+}
+film() {
+ start; drive key 0x72 wait 500 pinch 180 390 80 40 300 wait 1500 tap $SHUTTER wait 1500 pinch 180 390 40 100 300 wait 300
+ is "a recording keeps its lens" "$(lens)" wide; drive tap $SHUTTER wait 2500
+ is "the video" "$(size "$HOME"/Videos/Camera/* | head -1)" 960x540; is "the better lens after it" "$(lens)" back
 }
 gallery() {
  pictures 2; start; drive tap $GALLERY wait 900; is "above the picture" "$(at 180 120)" black

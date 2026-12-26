@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 
 use super::CameraControls;
 use crate::enums::ControlsLayout;
-use crate::{config, utils};
+use crate::{config, lenses, utils};
 
 /// How far a finger moves before it is clear where it goes. The window moves after 8 pixels.
 const MODE_SWIPE_THRESHOLD: f64 = 6.0;
@@ -33,6 +33,12 @@ mod imp {
     #[properties(wrapper_type = super::Camera)]
     pub struct Camera {
         pub selection: gtk::SingleSelection,
+        /// Hides the lenses next to a main one: for people they are one camera
+        pub main_lenses: gtk::CustomFilter,
+        /// The zoom that was asked for, where 1 is the main lens
+        pub wanted_zoom: Cell<f64>,
+        /// Whether the macro lens was asked for
+        pub wants_macro: Cell<bool>,
         pub provider: OnceCell<aperture::DeviceProvider>,
         pub players: RefCell<Option<gtk::MediaFile>>,
         settings: OnceCell<gio::Settings>,
@@ -80,6 +86,12 @@ mod imp {
         pub zoom_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub zoom_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub wide_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub wide_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub macro_button: TemplateChild<gtk::Button>,
 
         #[template_child]
         pub guidelines: TemplateChild<crate::GuidelinesBin>,
@@ -157,15 +169,25 @@ mod imp {
             }
         }
 
-        /// Toggles between the whole picture and twofold zoom.
+        /// Toggles between the whole picture of the main lens and twofold zoom.
         #[template_callback]
         fn on_zoom_button_clicked(&self) {
-            let zoom = if self.viewfinder.zoom() > 1.0 {
-                1.0
-            } else {
-                2.0
-            };
-            self.viewfinder.set_zoom(zoom);
+            let was_whole = !self.wants_macro.replace(false) && self.wanted_zoom.get() == 1.0;
+            self.obj().zoom_to(if was_whole { 2.0 } else { 1.0 }, true);
+        }
+
+        /// Shows as much as possible.
+        #[template_callback]
+        fn on_wide_button_clicked(&self) {
+            self.wants_macro.set(false);
+            self.obj().zoom_to(0.0, true);
+        }
+
+        /// Toggles between the macro lens and the main one.
+        #[template_callback]
+        fn on_macro_button_clicked(&self) {
+            self.wants_macro.set(!self.wants_macro.get());
+            self.obj().zoom_to(1.0, true);
         }
 
         /// Swiping sideways goes to the next mode, as if the modes were next to each other.
@@ -228,23 +250,47 @@ mod imp {
                 #[strong]
                 start,
                 move |gesture, _| {
-                    start.set(obj.imp().viewfinder.zoom());
+                    start.set(obj.imp().wanted_zoom.get());
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                 }
             ));
             gesture.connect_scale_changed(glib::clone!(
                 #[weak]
                 obj,
-                move |_, scale| obj.imp().viewfinder.set_zoom(start.get() * scale)
+                move |_, scale| obj.zoom_to(start.get() * scale, false)
+            ));
+            gesture.connect_end(glib::clone!(
+                #[weak]
+                obj,
+                move |_, _| obj.settle_zoom()
             ));
             self.overlay.add_controller(gesture);
 
             self.viewfinder.connect_zoom_notify(glib::clone!(
                 #[weak]
                 obj,
-                move |_| obj.update_zoom_button()
+                move |_| obj.update_zoom_buttons()
             ));
-            obj.update_zoom_button();
+            self.viewfinder.connect_camera_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.apply_zoom();
+                    obj.update_zoom_buttons();
+                }
+            ));
+            // The lens can't change during a recording, nor while a picture is taken.
+            self.viewfinder.connect_is_recording_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |_| obj.update_zoom_buttons()
+            ));
+            self.viewfinder.connect_picture_done(glib::clone!(
+                #[weak]
+                obj,
+                move |_, _| obj.settle_zoom()
+            ));
+            obj.update_zoom_buttons();
         }
     }
 
@@ -260,8 +306,20 @@ mod imp {
             // `on_camera_page_showing()` keep this in sync afterwards.
             self.page_visible.set(true);
 
+            self.wanted_zoom.set(1.0);
+
             let provider = aperture::DeviceProvider::instance();
             self.provider.set(provider.clone()).unwrap();
+            self.main_lenses.set_filter_func(glib::clone!(
+                #[weak]
+                provider,
+                #[upgrade_or]
+                true,
+                move |camera| {
+                    let camera = camera.downcast_ref::<aperture::Camera>().unwrap();
+                    provider.main_lens(camera) == *camera
+                }
+            ));
 
             let create_shortcut = |shortcut, value: CaptureMode| {
                 Shortcut::new(
@@ -289,18 +347,18 @@ mod imp {
             provider.connect_camera_added(glib::clone!(
                 #[weak]
                 obj,
-                move |provider, _| {
-                    obj.update_cameras_button(provider);
+                move |_, _| {
+                    obj.update_cameras_button();
                 }
             ));
             provider.connect_camera_removed(glib::clone!(
                 #[weak]
                 obj,
-                move |provider, _| {
-                    obj.update_cameras_button(provider);
+                move |_, _| {
+                    obj.update_cameras_button();
                 }
             ));
-            obj.update_cameras_button(provider);
+            obj.update_cameras_button();
 
             self.viewfinder.connect_state_notify(glib::clone!(
                 #[weak]
@@ -362,7 +420,10 @@ mod imp {
                 }
             ));
 
-            self.selection.set_model(Some(provider));
+            self.selection.set_model(Some(&gtk::FilterListModel::new(
+                Some(provider.clone()),
+                Some(self.main_lenses.clone()),
+            )));
             self.selection.connect_selected_item_notify(glib::clone!(
                 #[weak]
                 obj,
@@ -550,7 +611,7 @@ impl Camera {
                     log::error!("Could not start the device provider: {err}");
                 } else {
                     log::debug!("Device provider started");
-                    obj.update_cameras_button(&provider);
+                    obj.update_cameras_button();
                 };
             }
         ));
@@ -610,15 +671,14 @@ impl Camera {
     }
 
     fn camera_switched(&self) {
-        let provider = self.imp().provider.get().unwrap();
-
-        let current = self.imp().viewfinder.camera();
-
-        let mut pos = 0;
-        if current == provider.camera(0) {
-            pos += 1;
-        };
-        if let Some(camera) = provider.camera(pos) {
+        let current = self.current_main_lens();
+        let next = self
+            .imp()
+            .selection
+            .iter::<glib::Object>()
+            .filter_map(|camera| camera.ok().and_downcast::<aperture::Camera>())
+            .find(|camera| Some(camera) != current.as_ref());
+        if let Some(camera) = next {
             self.set_camera_inner(Some(camera));
         }
     }
@@ -635,6 +695,8 @@ impl Camera {
             self.stop_recording();
         }
 
+        imp.wants_macro.set(false);
+        imp.wanted_zoom.set(1.0);
         imp.viewfinder.set_zoom(1.0);
         imp.viewfinder.set_camera(camera);
     }
@@ -719,6 +781,10 @@ impl Camera {
                     }
                 }
 
+                if !obj.imp().records_again.get() {
+                    // The lens stayed the same during the recording
+                    obj.settle_zoom();
+                }
                 if obj.imp().records_again.take() {
                     glib::spawn_future_local(async move {
                         if let Err(err) = obj.start_recording().await {
@@ -776,19 +842,159 @@ impl Camera {
 
     /// Multiplies the zoom, `None` goes back to the whole picture.
     pub fn change_zoom(&self, factor: Option<f64>) {
-        let viewfinder = &self.imp().viewfinder;
-        viewfinder.set_zoom(factor.map_or(1.0, |factor| viewfinder.zoom() * factor));
+        let zoom = factor.map_or(1.0, |factor| self.imp().wanted_zoom.get() * factor);
+        self.zoom_to(zoom, true);
     }
 
-    fn update_zoom_button(&self) {
+    /// The camera that stands for the lens in use in the list of cameras.
+    fn current_main_lens(&self) -> Option<aperture::Camera> {
+        let imp = self.imp();
+        let camera = imp.viewfinder.camera()?;
+        Some(imp.provider.get().unwrap().main_lens(&camera))
+    }
+
+    /// The lenses next to the one in use, and it, without the macro lens, by their zoom factors.
+    fn zoom_lenses(&self) -> Vec<(f64, aperture::Camera)> {
+        let imp = self.imp();
+        let Some(camera) = imp.viewfinder.camera() else {
+            return Vec::new();
+        };
+        let mut lenses = imp
+            .provider
+            .get()
+            .unwrap()
+            .lenses(&camera)
+            .into_iter()
+            .filter(|lens| !lens.is_macro())
+            .map(|lens| (lens.lens_zoom().unwrap_or(1.0), lens))
+            .collect::<Vec<_>>();
+        lenses.sort_by(|a, b| a.0.total_cmp(&b.0));
+        lenses
+    }
+
+    fn macro_lens(&self) -> Option<aperture::Camera> {
+        let imp = self.imp();
+        let camera = imp.viewfinder.camera()?;
+        imp.provider
+            .get()
+            .unwrap()
+            .lenses(&camera)
+            .into_iter()
+            .find(aperture::Camera::is_macro)
+    }
+
+    /// Zooms, with another lens if that is a better one. `settled` is whether the zoom stays: then
+    /// the lens is the best one, otherwise it only changes if it has to.
+    fn zoom_to(&self, zoom: f64, settled: bool) {
+        let imp = self.imp();
+        let camera = imp.viewfinder.camera();
+
+        let (zoom, lens) = if imp.wants_macro.get() {
+            (zoom.max(1.0), self.macro_lens())
+        } else {
+            let lenses = self.zoom_lenses();
+            let factors = lenses.iter().map(|(factor, _)| *factor).collect::<Vec<_>>();
+            let Some(least) = factors.first() else {
+                return;
+            };
+            let zoom = zoom.max(*least);
+            let zoom = if settled {
+                lenses::snap(&factors, zoom)
+            } else {
+                zoom
+            };
+            let lens = match lenses
+                .iter()
+                .position(|(_, lens)| Some(lens) == camera.as_ref())
+            {
+                Some(current) => lenses::choose(&factors, current, zoom, settled),
+                None => lenses::choose(&factors, 0, zoom, true),
+            };
+            (zoom, Some(lenses[lens].1.clone()))
+        };
+        imp.wanted_zoom.set(zoom.min(aperture::MAXIMUM_ZOOM));
+
+        if lens.is_some()
+            && lens != camera
+            && !imp.viewfinder.is_recording()
+            && !imp.viewfinder.is_stopping_recording()
+            && !imp.viewfinder.is_taking_picture()
+        {
+            log::debug!(
+                "Changing to the lens {}",
+                lens.as_ref()
+                    .and_then(|lens| lens.nick())
+                    .unwrap_or_default()
+            );
+            // This applies the zoom, too
+            imp.viewfinder.set_camera(lens);
+        } else {
+            self.apply_zoom();
+        }
+        self.update_zoom_buttons();
+    }
+
+    /// Changes to the best lens for the zoom, which had to wait until now.
+    fn settle_zoom(&self) {
+        self.zoom_to(self.imp().wanted_zoom.get(), true);
+    }
+
+    /// Has the viewfinder add what the lens in use doesn't do of the zoom.
+    fn apply_zoom(&self) {
+        let imp = self.imp();
+        let lens = imp
+            .viewfinder
+            .camera()
+            .filter(|camera| !camera.is_macro())
+            .and_then(|camera| camera.lens_zoom())
+            .unwrap_or(1.0);
+        let zoom = imp.wanted_zoom.get() / lens;
+        imp.viewfinder
+            .set_zoom(zoom.clamp(1.0, aperture::MAXIMUM_ZOOM));
+    }
+
+    fn update_zoom_buttons(&self) {
         let imp = self.imp();
 
-        let label = utils::format_zoom(imp.viewfinder.zoom());
-        // TRANSLATORS the name of a button for screen readers, {zoom} is for example 2×
-        let name = gettext("Zoom {zoom}").replace("{zoom}", &label);
-        imp.zoom_label.set_label(&label);
+        let zoom = imp.wanted_zoom.get();
+        let is_macro = imp.wants_macro.get();
+        let recorded = imp
+            .viewfinder
+            .camera()
+            .filter(|_| imp.viewfinder.is_recording());
+        let lenses = self.zoom_lenses();
+        let wide = lenses.first().filter(|(factor, _)| *factor < 1.0);
+        let macro_lens = self.macro_lens();
+        let has_lenses = wide.is_some() || macro_lens.is_some();
+        let is_wide = wide.is_some() && !is_macro && zoom < 1.0;
+
+        let update = |button: &gtk::Button, label: &gtk::Label, zoom, is_current: bool| {
+            let zoom = utils::format_zoom(zoom);
+            label.set_label(&zoom);
+            // TRANSLATORS the name of a button for screen readers, {zoom} is for example 2×
+            let name = gettext("Zoom {zoom}").replace("{zoom}", &zoom);
+            button.update_property(&[gtk::accessible::Property::Label(&name)]);
+            mark(button, has_lenses && is_current);
+        };
+
+        let is_main = !is_wide && !is_macro;
+        let main_zoom = if is_main || !has_lenses { zoom } else { 1.0 };
+        update(&imp.zoom_button, &imp.zoom_label, main_zoom, is_main);
+        // Without the macro lens every other one can do this
         imp.zoom_button
-            .update_property(&[gtk::accessible::Property::Label(&name)]);
+            .set_sensitive(recorded.as_ref().is_none_or(|camera| !camera.is_macro()));
+
+        imp.wide_button.set_visible(wide.is_some());
+        if let Some((factor, lens)) = wide {
+            let wide_zoom = if is_wide { zoom } else { *factor };
+            update(&imp.wide_button, &imp.wide_label, wide_zoom, is_wide);
+            imp.wide_button
+                .set_sensitive(recorded.as_ref().is_none_or(|camera| camera == lens));
+        }
+
+        imp.macro_button.set_visible(macro_lens.is_some());
+        imp.macro_button.set_sensitive(recorded.is_none());
+        mark(&imp.macro_button, is_macro);
     }
 
     pub fn toggle_guidelines(&self) {
@@ -802,16 +1008,20 @@ impl Camera {
         self.imp().viewfinder.is_recording()
     }
 
-    fn update_cameras_button(&self, provider: &aperture::DeviceProvider) {
+    fn update_cameras_button(&self) {
         let imp = self.imp();
 
+        // Whether a lens is one next to a main one depends on the other cameras
+        imp.main_lenses.changed(gtk::FilterChange::Different);
+        self.update_zoom_buttons();
+
         imp.camera_controls
-            .update_visible_camera_button(provider.n_items());
+            .update_visible_camera_button(imp.selection.n_items());
 
         // We need to set the correct selected item at least when loading. The
         // default camera might not be the first one. A similar thing happens
         // when a camera is removed.
-        let camera = imp.viewfinder.camera();
+        let camera = self.current_main_lens();
         if let Some(pos) = imp
             .selection
             // gtk::SingleSelection will Always returns glib::Object as its
@@ -914,6 +1124,20 @@ async fn stream() -> anyhow::Result<OwnedFd> {
         .open_pipe_wire_remote(camera::OpenPipeWireRemoteOptions::default())
         .await
         .context("org.freedesktop.portal.Camera.OpenPipeWireRemote")
+}
+
+/// Shows people, also those with a screen reader, which one of the lenses is in use.
+fn mark(button: &gtk::Button, is_current: bool) {
+    if is_current {
+        button.add_css_class("current");
+    } else {
+        button.remove_css_class("current");
+    }
+    button.update_state(&[gtk::accessible::State::Pressed(if is_current {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    })]);
 }
 
 // Id used to identify the last-used camera.

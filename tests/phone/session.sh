@@ -17,11 +17,19 @@ dbus-run-session -- bash -c '
  for i in $(seq 100); do ls wayland-? >/dev/null 2>&1 && break; sleep .1; done
  export WAYLAND_DISPLAY=$(ls -d wayland-? | head -1)
  # pipewiresink crashes now and then when a reader leaves
+ cameras="back front"
+ if [ -n "$LENSES" ]; then # the main one comes last
+  cameras="back front wide macro"
+  { LENS=macro:atoll.camera.macro=true "$HERE"/camera.py "Built-in Back Camera" back snow 640x480 >camera3.log 2>&1; touch camera-gone; } &
+  { LENS=wide:atoll.camera.zoom=0.6 "$HERE"/camera.py "Built-in Back Camera" back circular 960x540 >camera4.log 2>&1; touch camera-gone; } &
+  sleep 1; export LENS=back:atoll.camera.zoom=1
+ fi
  { "$HERE"/camera.py "Built-in Back Camera" back smpte >camera.log 2>&1; touch camera-gone; } &
+ unset LENS
  { "$HERE"/camera.py "Built-in Front Camera" front ball >camera2.log 2>&1; touch camera-gone; } &
  sleep 1.5
  # pipewiresink mostly does not come back after its last reader left, so there is another one
- for c in back front; do gst-launch-1.0 -q pipewiresrc target-object=test-$c ! fakesink sync=false >/dev/null 2>&1 & done
+ for c in $cameras; do gst-launch-1.0 -q pipewiresrc target-object=test-$c ! fakesink sync=false >/dev/null 2>&1 & done
  "$@"; r=$?
  kill $(jobs -p) 2>/dev/null; exit $r' _ "$@" 2>"$XDG_RUNTIME_DIR/session.log"
 r=$?
