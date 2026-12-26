@@ -59,6 +59,11 @@
       <summary>Picture format</summary>
       <description>Whether to save pictures as png or jpeg</description>
     </key>
+    <key name="large-pictures" type="b">
+      <default>false</default>
+      <summary>Take pictures in the largest size</summary>
+      <description>Whether to take pictures in the largest size the camera offers instead of the size for videos. The preview is that large too, which not every device keeps up with</description>
+    </key>
     <key name="last-camera-id" type="s">
       <default>""</default>
       <summary>Last Camera Used ID</summary>
