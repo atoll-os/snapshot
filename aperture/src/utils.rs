@@ -4,10 +4,19 @@ pub(crate) struct Size {
     pub height: i32,
 }
 
+/// Which of its sizes a camera streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameSize {
+    /// One that can be recorded, with at most 1080 lines
+    Video,
+    /// The one with the most pixels
+    Largest,
+}
+
 pub(crate) mod caps {
     use std::sync::LazyLock;
 
-    use super::Size;
+    use super::{FrameSize, Size};
 
     pub static IR_CAPS: LazyLock<gst::Caps> = LazyLock::new(|| {
         crate::SUPPORTED_ENCODINGS
@@ -86,7 +95,23 @@ pub(crate) mod caps {
             .or(best_size_fallback)
     }
 
-    fn best_resolution_for_fps(caps: &gst::Caps, framerate: gst::Fraction) -> gst::Caps {
+    /// The mode with the most pixels, for pictures.
+    pub(crate) fn largest_mode(caps: &gst::Caps) -> Option<Size> {
+        caps.iter()
+            .filter_map(|cap| {
+                Some(Size {
+                    width: cap.get("width").ok()?,
+                    height: cap.get("height").ok()?,
+                })
+            })
+            .max_by_key(|size| i64::from(size.width) * i64::from(size.height))
+    }
+
+    fn best_resolution_for_fps(
+        caps: &gst::Caps,
+        framerate: gst::Fraction,
+        frame_size: FrameSize,
+    ) -> gst::Caps {
         let fixed_caps = crate::SUPPORTED_ENCODINGS
             .iter()
             .map(|encoding| {
@@ -97,8 +122,12 @@ pub(crate) mod caps {
             .collect::<gst::Caps>();
         let caps_with_format = caps.intersect_with_mode(&fixed_caps, gst::CapsIntersectMode::First);
 
-        // We try to find the biggest height smaller than `MAX_HEIGHT`p.
-        if let Some(Size { height, width }) = best_mode(&caps_with_format) {
+        let mode = match frame_size {
+            // We try to find the biggest height smaller than `MAX_HEIGHT`p.
+            FrameSize::Video => best_mode(&caps_with_format),
+            FrameSize::Largest => largest_mode(&caps_with_format),
+        };
+        if let Some(Size { height, width }) = mode {
             let fixed_res = crate::SUPPORTED_ENCODINGS
                 .iter()
                 .map(|encoding| {
@@ -173,11 +202,11 @@ pub(crate) mod caps {
     }
 
     // For each resolution and format we only keep the highest resolution.
-    pub(crate) fn filter_caps(caps: gst::Caps) -> gst::Caps {
+    pub(crate) fn filter_caps(caps: gst::Caps, frame_size: FrameSize) -> gst::Caps {
         let mut best_caps = gst::Caps::new_empty();
         caps.iter().for_each(|s| {
             if let Some(framerate) = framerate_from_structure(s) {
-                let best = best_resolution_for_fps(&caps, framerate);
+                let best = best_resolution_for_fps(&caps, framerate, frame_size);
                 let best_sorted = sort_caps_for_preferred_formats(best);
                 best_caps.merge(best_sorted);
             }
@@ -489,5 +518,51 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn test_filter_caps_frame_size() {
+        gst::init().expect("Failed to initialize gst");
+
+        let camera = |sizes: &[(i32, i32)]| {
+            sizes
+                .iter()
+                .map(|(width, height)| {
+                    gst_video::VideoCapsBuilder::new()
+                        .width(*width)
+                        .height(*height)
+                        .framerate(gst::Fraction::new(30, 1))
+                        .build()
+                })
+                .collect::<gst::Caps>()
+        };
+        let chosen = |sizes: &[(i32, i32)], frame_size| {
+            let caps = caps::filter_caps(camera(sizes), frame_size);
+            let first = caps.structure(0).unwrap();
+            (first.get("width").unwrap(), first.get("height").unwrap())
+        };
+
+        let phone = [
+            (640, 480),
+            (1920, 1080),
+            (5120, 2160),
+            (5120, 2880),
+            (3840, 2400),
+        ];
+        assert_eq!(chosen(&phone, FrameSize::Video), (1920, 1080));
+        assert_eq!(chosen(&phone, FrameSize::Largest), (5120, 2880));
+
+        // More pixels count, not more width
+        let wide = [(2960, 1440), (2560, 2048), (1920, 1080)];
+        assert_eq!(chosen(&wide, FrameSize::Largest), (2560, 2048));
+
+        // Only the order differs: the other sizes stay, for a camera that can't do the first
+        let caps = |frame_size| caps::filter_caps(camera(&phone), frame_size);
+        assert_eq!(caps(FrameSize::Video), caps(FrameSize::Largest));
+        assert!(!caps(FrameSize::Video).is_strictly_equal(&caps(FrameSize::Largest)));
+
+        let webcam = [(640, 480), (1280, 720)];
+        assert_eq!(chosen(&webcam, FrameSize::Video), (1280, 720));
+        assert_eq!(chosen(&webcam, FrameSize::Largest), (1280, 720));
     }
 }

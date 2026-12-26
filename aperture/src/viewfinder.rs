@@ -16,6 +16,7 @@ use crate::ViewfinderState;
 use crate::code_detector::QrCodeDetector;
 use crate::hardware_encoder;
 use crate::recording;
+use crate::utils::FrameSize;
 use crate::zoom::ZoomFilter;
 
 /// Default bitrate
@@ -83,6 +84,8 @@ mod imp {
         enable_hw_encoding: Cell<bool>,
         #[property(get = Self::zoom, set = Self::set_zoom, explicit_notify, minimum = 1.0, maximum = MAXIMUM_ZOOM, default = 1.0)]
         zoom: Cell<f64>,
+        #[property(get, set = Self::set_large_pictures, explicit_notify)]
+        large_pictures: Cell<bool>,
         /// Whether the application stopped the stream
         pub is_stopped: Cell<bool>,
 
@@ -283,6 +286,16 @@ mod imp {
             }
             self.obj().queue_draw();
             self.obj().notify_zoom();
+        }
+
+        fn set_large_pictures(&self, value: bool) {
+            let obj = self.obj();
+
+            if value != self.large_pictures.replace(value) {
+                obj.update_preview_scaling();
+                obj.update_frame_size();
+                obj.notify_large_pictures();
+            }
         }
 
         fn set_enable_hw_encoding(&self, value: bool) {
@@ -527,6 +540,14 @@ glib::wrapper! {
     ///
     ///  Readable | Writable
     ///
+    /// #### `large-pictures`
+    /// Whether the camera streams its largest size, for pictures with all pixels it has, and not one
+    /// with at most 1080 lines. Changing it restarts the stream if the camera has a larger size. Turn
+    /// it off before recording: the encoders are set up for the smaller size. If a picture is being
+    /// taken or a recording ends, it changes afterwards.
+    ///
+    ///  Readable | Writable
+    ///
     /// #### `camera`
     ///  The camera that is currently being used.
     /// The [`DeviceProvider`][crate::DeviceProvider] handles obtaining new cameras,
@@ -631,14 +652,53 @@ impl Viewfinder {
         // Set after we cannot fail anymore.
         imp.is_taking_picture.set(true);
 
-        self.set_tags();
-
-        let camerabin = imp.camerabin();
-        camerabin.set_property_from_str("mode", "mode-image");
-        camerabin.set_property("location", location.as_ref().display().to_string());
-        camerabin.emit_by_name::<()>("start-capture", &[]);
+        if imp.camerabin().current_state() == gst::State::Playing {
+            self.capture_picture(location.as_ref());
+        } else {
+            // The stream is still starting, with another camera or frame size
+            let location = location.as_ref().to_owned();
+            glib::spawn_future_local(glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                async move { obj.capture_picture_when_playing(&location).await }
+            ));
+        }
 
         Ok(())
+    }
+
+    fn capture_picture(&self, location: &Path) {
+        self.set_tags();
+
+        let camerabin = self.imp().camerabin();
+        camerabin.set_property_from_str("mode", "mode-image");
+        camerabin.set_property("location", location.display().to_string());
+        camerabin.emit_by_name::<()>("start-capture", &[]);
+    }
+
+    async fn capture_picture_when_playing(&self, location: &Path) {
+        let imp = self.imp();
+        let pipeline = imp.pipeline();
+
+        for _ in 0..100 {
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            if !imp.is_taking_picture.get() {
+                // Cancelled, and the application knows
+                return;
+            }
+            if imp.is_stopped.get() || !self.is_current(&pipeline) {
+                break;
+            }
+            if pipeline.camerabin.current_state() == gst::State::Playing {
+                self.capture_picture(location);
+                return;
+            }
+        }
+
+        // Stopped meanwhile, or the camera doesn't come back
+        imp.is_taking_picture.set(false);
+        self.emit_picture_done(None);
+        self.update_frame_size();
     }
 
     /// Starts recording a video.
@@ -874,11 +934,12 @@ impl Viewfinder {
         self.set_next_camera();
     }
 
-    /// Sets the camera that was chosen while a recording was ending.
+    /// Sets the camera and the frame size that were chosen while a recording was ending.
     fn set_next_camera(&self) {
         if let Some(camera) = self.imp().next_camera.take() {
             self.set_camera(camera);
         }
+        self.update_frame_size();
     }
 
     /// Stop recording video.
@@ -1211,6 +1272,21 @@ impl Viewfinder {
         paintable.set_property_from_str("orientation", &orientation);
     }
 
+    /// Draws large frames straight at the size of the preview.
+    ///
+    /// GTK otherwise first makes a row of smaller copies of every frame that is more than twice as
+    /// large as its preview, each time in new memory. With 15 million pixels thirty times a second that
+    /// is most of the work of the whole preview.
+    fn update_preview_scaling(&self) {
+        let Some(paintable) = self.imp().picture.paintable() else {
+            return;
+        };
+        // Since gst-plugin-gtk4 0.12
+        if paintable.has_property_with_type("use-scaling-filter", bool::static_type()) {
+            paintable.set_property("use-scaling-filter", self.large_pictures());
+        }
+    }
+
     /// How far the device is turned clockwise from upright, in degrees.
     fn device_rotation(&self) -> u32 {
         if !self.is_built_in_camera() {
@@ -1262,6 +1338,7 @@ impl Viewfinder {
         self.imp().is_taking_picture.set(false);
 
         self.emit_picture_done(Some(file));
+        self.update_frame_size();
     }
 
     fn on_video_done(&self) {
@@ -1553,6 +1630,7 @@ impl Viewfinder {
         }
 
         imp.picture.set_paintable(Some(&paintable));
+        self.update_preview_scaling();
 
         imp.pipeline.replace(Some(Rc::new(Pipeline {
             camerabin,
@@ -1617,7 +1695,9 @@ impl Viewfinder {
 
         let bitrate = self
             .camera()
-            .and_then(|camera| crate::utils::caps::recording_bitrate(&camera.best_caps()))
+            .and_then(|camera| {
+                crate::utils::caps::recording_bitrate(&camera.best_caps(FrameSize::Video))
+            })
             .map_or(DEFAULT_BITRATE, |bitrate| bitrate.max(DEFAULT_BITRATE));
         log::debug!("Recording at {bitrate} kbit/s");
 
@@ -1700,7 +1780,9 @@ impl Viewfinder {
                     .description("Standard MP4/H264/MP3");
 
                 let video_profile = if uses_v4l2 {
-                    let caps = self.camera().map(|camera| camera.best_caps());
+                    let caps = self
+                        .camera()
+                        .map(|camera| camera.best_caps(FrameSize::Video));
                     let size = caps
                         .as_ref()
                         .and_then(|caps| caps.structure(0))
@@ -1882,6 +1964,51 @@ impl Viewfinder {
         Ok(wrappercamerabinsrc)
     }
 
+    fn frame_size(&self) -> FrameSize {
+        if self.large_pictures() {
+            FrameSize::Largest
+        } else {
+            FrameSize::Video
+        }
+    }
+
+    /// Restarts the camera if it should stream another size than it does. While a picture is being
+    /// taken or a recording ends that waits until it is done.
+    fn update_frame_size(&self) {
+        let imp = self.imp();
+
+        if imp.is_taking_picture.get() || imp.is_recording_video.borrow().is_some() {
+            return;
+        }
+        let pipeline = imp.pipeline();
+        let Some(camera) = self.camera() else {
+            return;
+        };
+        let Some(capsfilter) = pipeline.capsfilter.get() else {
+            return;
+        };
+        let caps = camera.best_caps(self.frame_size());
+        // They differ in their order only: all sizes are in there, the wanted one is the first
+        if capsfilter
+            .property::<gst::Caps>("caps")
+            .is_strictly_equal(&caps)
+        {
+            return;
+        }
+
+        let is_running = matches!(
+            pipeline.camerabin.current_state(),
+            gst::State::Playing | gst::State::Paused
+        );
+        if is_running {
+            self.halt_stream();
+        }
+        capsfilter.set_property("caps", &caps);
+        if is_running {
+            self.resume_stream();
+        }
+    }
+
     fn setup_camera_element(&self, camera: &crate::Camera) -> Result<(), glib::BoolError> {
         let imp = self.imp();
 
@@ -1898,8 +2025,7 @@ impl Viewfinder {
         }
 
         if let Some(capsfilter) = pipeline.capsfilter.get() {
-            let caps = camera.best_caps();
-            capsfilter.set_property("caps", &caps);
+            capsfilter.set_property("caps", camera.best_caps(self.frame_size()));
         }
 
         let is_front_camera = !matches!(camera.location(), crate::CameraLocation::Back);

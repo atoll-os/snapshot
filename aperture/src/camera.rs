@@ -151,11 +151,11 @@ impl Camera {
         Ok(element)
     }
 
-    pub(crate) fn best_caps(&self) -> gst::Caps {
+    pub(crate) fn best_caps(&self, frame_size: utils::FrameSize) -> gst::Caps {
         let caps = self
             .caps()
             .unwrap_or_else(|| gst::Caps::builder("video/x-raw").build());
-        let highest_res_caps = utils::caps::filter_caps(caps);
+        let highest_res_caps = utils::caps::filter_caps(caps, frame_size);
         log::debug!("Using caps: {highest_res_caps:#?}");
 
         highest_res_caps

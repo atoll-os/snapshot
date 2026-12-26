@@ -125,9 +125,18 @@ mod imp {
                 };
                 self.obj()
                     .set_detect_codes(matches!(capture_mode, CaptureMode::QrDetection));
+                self.update_large_pictures();
 
                 self.obj().notify_capture_mode();
             }
+        }
+
+        /// Uses the camera's largest size for pictures only, and only where that is switched on.
+        fn update_large_pictures(&self) {
+            self.viewfinder.set_large_pictures(
+                matches!(self.capture_mode.get(), CaptureMode::Picture)
+                    && self.settings().boolean("large-pictures"),
+            );
         }
 
         pub fn settings(&self) -> &gio::Settings {
@@ -400,6 +409,16 @@ mod imp {
             self.settings()
                 .bind("capture-mode", &*obj, "capture-mode")
                 .build();
+
+            self.settings().connect_changed(
+                Some("large-pictures"),
+                glib::clone!(
+                    #[weak(rename_to = imp)]
+                    self,
+                    move |_, _| imp.update_large_pictures()
+                ),
+            );
+            self.update_large_pictures();
 
             let format = if aperture::is_h264_encoding_supported() {
                 log::debug!("Found openh264enc feature, using the h264/mp4 profile");
