@@ -35,6 +35,7 @@ There already: self-timer, guidelines, QR codes, switching between cameras, land
 | The camera is off when nobody can see the viewfinder | `org.gnome.ScreenSaver`, `GtkWindow:suspended` | - |
 | Two pictures on each side stay in memory: 27 MB for the same 25 | - | - |
 | Messages are above the buttons of narrow windows | libadwaita | - |
+| Photos in the camera's largest size, videos in 1080p as before. Off, see below | GSettings key `large-pictures` | - |
 
 A wide window only gets the zoom button and the larger menu of a picture.
 
@@ -81,6 +82,14 @@ A wide window only gets the zoom button and the larger menu of a picture.
   records in software until it is restarted or the switch is turned off and on. What is left behind may end when the
   kernel lets it.
 - **Stopped before the first frame**, a recording ends too. In 51.0 the app then waits for its end forever.
+- **Photos in the largest size are for each device to turn on.** 51.0 takes them from the video stream, so they have at
+  most 1080 lines, 2 of the 20 million pixels of a front camera. With the key `large-pictures` the camera streams its
+  largest size for photos and the size as before for videos and QR codes, and is restarted in between. The key is off and
+  has no switch in the preferences: it costs power and light (measured below), and depends on the phone. A device turns
+  it on with a `.gschema.override`. Not measured on the OnePlus 6T, so it stays off there.
+- **The preview is drawn straight from the large frames.** GTK makes a row of smaller copies of a texture that is drawn at
+  less than half its size, here of every frame and each time in new memory. `use-scaling-filter` of `gtk4paintablesink`
+  avoids it. It is only set with `large-pictures`.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
@@ -112,6 +121,26 @@ A wide window only gets the zoom button and the larger menu of a picture.
 
 The recording no longer gets there, so this app needs no patch of PipeWire. Another app that holds on to the frames of
 `pipewiresrc` can still run into it until Debian has a release with the remedy.
+
+## Photos in the largest size on the Xiaomi Mi 10T Pro, measured
+
+With the app on Atoll with a mainline kernel, 2026-12-26, in a room with a lamp. The load is that of the whole phone,
+800 % are all eight cores:
+
+| | 1080 lines | `large-pictures` |
+| --- | --- | --- |
+| photo, front camera | 1920x1080, 3 MB | 5120x2880, 23 MB |
+| photo, a back camera | | 3840x2400, 17 MB |
+| load with the preview, front | 72 % | 105 to 115 % |
+| the same with GTK's smaller copies | | 288 % |
+| load with the preview in video mode | 74 % | 69 % |
+| video | 1920x1080 | 1920x1080 |
+
+- Changing between photo and video stops the preview for 0.5 to 0.9 s.
+- **In the dark a large photo is darker and has more noise**, about half as bright: exposure and gain are at their limits,
+  and the camera's small mode adds up neighbouring pixels. With enough light the limits are not reached.
+- The size is the largest one PipeWire lists, which are common formats only. The sensor of that back camera has 4200x3120
+  pixels, so a 4:3 photo with all of them needs a change in libcamera's or PipeWire's list.
 
 ## Left out
 
