@@ -113,6 +113,12 @@ camera .zoombutton {
   padding: 0;
 }
 
+/* The lens in use, where there are several */
+camera .zoombutton.current {
+  background-color: rgba(255, 255, 255, 0.9);
+  color: rgba(0, 0, 0, 0.8);
+}
+
 /* Not on top of the shutter and the buttons of the gallery */
 toastoverlay.narrow toast {
   margin-bottom: 96px;

@@ -39,7 +39,7 @@ pub(crate) use pipeline_tee::PipelineTee;
 pub use utils::{
     is_h264_encoding_supported, is_hardware_encoding_supported, prefers_hardware_encoding,
 };
-pub use viewfinder::Viewfinder;
+pub use viewfinder::{MAXIMUM_ZOOM, Viewfinder};
 
 pub(crate) static APP_ID: OnceLock<&'static str> = OnceLock::new();
 pub(crate) const SUPPORTED_ENCODINGS: [&str; 2] = ["video/x-raw", "image/jpeg"];

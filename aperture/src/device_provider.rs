@@ -268,10 +268,57 @@ impl DeviceProvider {
     pub(crate) fn default_camera(&self) -> Option<crate::Camera> {
         let imp = self.imp();
         let cameras = imp.cameras.borrow();
-        imp.default_cb
-            .get()
-            .and_then(|f| cameras.iter().find(|c| f(c)))
+        cameras
+            .iter()
+            .find(|camera| camera.is_main_lens())
+            .or_else(|| {
+                imp.default_cb
+                    .get()
+                    .and_then(|f| cameras.iter().find(|c| f(c)))
+            })
             .cloned()
+    }
+
+    /// The camera to start with: the main one of several lenses, or else the first one.
+    pub(crate) fn first_camera(&self) -> Option<crate::Camera> {
+        let cameras = self.imp().cameras.borrow();
+        cameras
+            .iter()
+            .find(|camera| camera.is_main_lens())
+            .or(cameras.first())
+            .cloned()
+    }
+
+    /// Gets the cameras that are lenses of the same camera for people, `camera` included.
+    ///
+    /// # Returns
+    ///
+    /// only `camera`, unless the device describes several lenses with a main one among them.
+    pub fn lenses(&self, camera: &crate::Camera) -> Vec<crate::Camera> {
+        let location = camera.location();
+        let lenses = self
+            .imp()
+            .cameras
+            .borrow()
+            .iter()
+            .filter(|lens| {
+                lens.location() == location && (lens.is_main_lens() || lens.is_extra_lens())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if lenses.contains(camera) && lenses.iter().any(crate::Camera::is_main_lens) {
+            lenses
+        } else {
+            vec![camera.clone()]
+        }
+    }
+
+    /// Gets the camera that stands for all lenses `camera` belongs to.
+    pub fn main_lens(&self, camera: &crate::Camera) -> crate::Camera {
+        self.lenses(camera)
+            .into_iter()
+            .find(crate::Camera::is_main_lens)
+            .unwrap_or_else(|| camera.clone())
     }
 
     /// Gets a [`Camera`] object for the given camera index.

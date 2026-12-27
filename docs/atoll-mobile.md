@@ -36,6 +36,7 @@ There already: self-timer, guidelines, QR codes, switching between cameras, land
 | Two pictures on each side stay in memory: 27 MB for the same 25 | - | - |
 | Messages are above the buttons of narrow windows | libadwaita | - |
 | Photos in the camera's largest size, videos in 1080p as before. Off, see below | GSettings key `large-pictures` | - |
+| Several lenses at the back are one camera, chosen with the zoom. Only where a device describes them, see below | PipeWire properties | buttons 0.6x, 1x and close-up |
 
 A wide window only gets the zoom button and the larger menu of a picture.
 
@@ -90,6 +91,16 @@ A wide window only gets the zoom button and the larger menu of a picture.
 - **The preview is drawn straight from the large frames.** GTK makes a row of smaller copies of a texture that is drawn at
   less than half its size, here of every frame and each time in new memory. `use-scaling-filter` of `gtk4paintablesink`
   avoids it. It is only set with `large-pictures`.
+- **Several lenses are one camera, if the device says which is which.** libcamera lists each lens as a camera, all with the
+  same name, and doesn't tell their angles. A device describes them with a WirePlumber rule: `atoll.camera.zoom` is `1.0`
+  for the main lens and for example `0.6` for a wide one, `atoll.camera.macro` is `true` for one that only sees close.
+  Then the button for the cameras only turns between back and front, the app starts with the main lens, and the zoom
+  goes on below 1x. Without a main lens described nothing is hidden, so the OnePlus 6T and computers stay as they are.
+- **The lens changes when the fingers are off.** That stops the preview for a moment, so while they move the wide lens is
+  enlarged past 1x. Only below what the main lens can show it changes at once. During a recording the lens stays, and
+  the better one comes after it; the same for a picture that is being taken.
+- **No mixing of lenses.** Android's camera apps compute one picture from two lenses while the zoom goes from one to the
+  other. That needs both cameras at once and their calibration.
 - **In a Flatpak** the lock screen and the turn of the screen are not visible. The permissions for them would also allow
   to unlock and to rearrange the screens, so the manifest doesn't ask for them. The app then does what 51.0 does. It
   doesn't get the volume keys either.
@@ -146,7 +157,8 @@ With the app on Atoll with a mainline kernel, 2026-12-26, in a room with a lamp.
 
 - **Camera over the lock screen.** The shell would have to show one app without unlocking, and the app a gallery with only
   the pictures of this visit.
-- **A name for each of three cameras.** The button goes to the next camera, or opens a list from three on, as before.
+- **A name for each of three cameras** that no device describes. The button goes to the next camera, or opens a list from
+  three on, as before.
 
 ## Known limits
 

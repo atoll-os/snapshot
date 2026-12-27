@@ -3,6 +3,7 @@
 mod config;
 mod application;
 mod enums;
+mod lenses;
 mod utils;
 mod widgets;
 

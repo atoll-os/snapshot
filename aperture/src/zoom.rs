@@ -39,7 +39,10 @@ impl ZoomFilter {
         convert.link(&crop)?;
 
         let last = if let Some(capsfilter) = &capsfilter {
-            let scale = gst::ElementFactory::make("videoscale").build()?;
+            // What is left is a pixel or two away from the shape of the frame. That is not worth borders.
+            let scale = gst::ElementFactory::make("videoscale")
+                .property("add-borders", false)
+                .build()?;
             bin.add_many([&scale, capsfilter])?;
             gst::Element::link_many([&crop, &scale, capsfilter])?;
             capsfilter
@@ -73,9 +76,17 @@ impl ZoomFilter {
                 && let Some(crop) = crop.upgrade()
             {
                 if let Some(capsfilter) = capsfilter.as_ref().and_then(glib::WeakRef::upgrade) {
+                    // Without it videoscale makes up for these pixels with another shape of the
+                    // pixels, and no encoder goes on when that changes.
+                    let pixel = caps
+                        .caps()
+                        .structure(0)
+                        .and_then(|s| s.get::<gst::Fraction>("pixel-aspect-ratio").ok())
+                        .unwrap_or_else(|| gst::Fraction::new(1, 1));
                     let caps = gst::Caps::builder("video/x-raw")
                         .field("width", size.0)
                         .field("height", size.1)
+                        .field("pixel-aspect-ratio", pixel)
                         .build();
                     capsfilter.set_property("caps", &caps);
                 }
@@ -116,7 +127,8 @@ fn apply(crop: &gst::Element, size: (i32, i32), zoom: f64) {
 
 /// How much to cut off at each end of `length`. Even, as chroma is stored for pairs of pixels.
 fn margin(length: i32, zoom: f64) -> i32 {
-    let margin = (length as f64 * (1.0 - 1.0 / zoom.max(1.0)) / 2.0) as i32;
+    // A bit more, as 96 is 95.99999 for a zoom like 0.75 / 0.6
+    let margin = (length as f64 * (1.0 - 1.0 / zoom.max(1.0)) / 2.0 + 0.001) as i32;
     margin & !1
 }
 
@@ -130,10 +142,15 @@ mod tests {
         assert_eq!(margin(1920, 0.5), 0);
         assert_eq!(margin(1920, 2.0), 480);
         assert_eq!(margin(1080, 4.0), 404);
+        assert_eq!(margin(960, 0.75 / 0.6), 96);
     }
 
     /// The size of the frames that come out of `filter` for frames of 640x480
     fn output(filter: &ZoomFilter) -> (i32, i32) {
+        size(&output_caps(filter)).unwrap()
+    }
+
+    fn output_caps(filter: &ZoomFilter) -> gst::Caps {
         let pipeline = gst::Pipeline::new();
         let src = gst::ElementFactory::make("videotestsrc")
             .property("num-buffers", 2)
@@ -160,7 +177,7 @@ mod tests {
         result.unwrap();
         let caps = sink.static_pad("sink").unwrap().current_caps().unwrap();
         pipeline.set_state(gst::State::Null).unwrap();
-        size(&caps).unwrap()
+        caps
     }
 
     #[test]
@@ -176,5 +193,13 @@ mod tests {
         let video = ZoomFilter::scaling().unwrap();
         video.set_zoom(2.0);
         assert_eq!(output(&video), (640, 480));
+
+        // An encoder must not see any change of the caps, whatever the zoom is
+        let whole = output_caps(&ZoomFilter::scaling().unwrap());
+        for zoom in [1.1, 1.3, 1.7, 3.3] {
+            let video = ZoomFilter::scaling().unwrap();
+            video.set_zoom(zoom);
+            assert_eq!(output_caps(&video), whole, "{zoom}");
+        }
     }
 }

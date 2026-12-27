@@ -21,7 +21,9 @@ there is done by hand, not by an agent.
 | window: Buttons and menus for a finger | Atoll | carried, until Priel has it (atoll-os/priel#50) |
 | aperture: Record with a lighter encoder on ARM | Atoll | carried |
 | aperture: Use the encoder of the phone's chip | Atoll | carried |
+| aperture: Zoom while recording without ending the video | Atoll | carried, belongs to the zoom |
 | aperture: Take pictures in the camera's largest size | Atoll | carried, off unless a device turns it on |
+| camera: One back camera with several lenses | Atoll | carried, only where a device describes its lenses |
 | Update German translation | Atoll | carried |
 | tests: Use the app with fingers | Atoll | stays here |
 | docs: Describe Atoll's changes | Atoll | stays here |
